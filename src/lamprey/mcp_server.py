@@ -230,5 +230,49 @@ async def main():
         )
 
 
+def http_app():
+    """Starlette ASGI app for Smithery listing: uvicorn lamprey.mcp_server:app --port 8003"""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    session_manager = StreamableHTTPSessionManager(
+        app=server,
+        stateless=True,
+        json_response=True,
+    )
+
+    async def handle_mcp(scope, receive, send):
+        await session_manager.handle_request(scope, receive, send)
+
+    async def health(request):
+        from starlette.responses import JSONResponse
+
+        return JSONResponse(
+            {"status": "ok", "service": "lamprey-mcp", "transport": "streamable-http"}
+        )
+
+    return Starlette(
+        routes=[
+            Route("/health", health),
+            Route("/mcp", handle_mcp, methods=["GET", "POST", "DELETE"]),
+        ]
+    )
+
+
+app = http_app()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    import sys
+
+    if "--http" in sys.argv:
+        import uvicorn
+
+        port = 8003
+        for i, arg in enumerate(sys.argv):
+            if arg == "--port" and i + 1 < len(sys.argv):
+                port = int(sys.argv[i + 1])
+        uvicorn.run(app, host="0.0.0.0", port=port)
+    else:
+        asyncio.run(main())
