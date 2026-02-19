@@ -1,7 +1,18 @@
 startCommand:
   type: stdio
-  configSchema: {}
-  commandFunction:
-    - python
-    - -m
-    - lamprey.mcp_server
+  configSchema:
+    type: object
+    properties:
+      outputDir:
+        type: string
+        description: "Directory for analysis reports and output"
+  exampleConfig:
+    outputDir: "./lamprey-data"
+  commandFunction: |-
+    (config) => ({
+      command: 'python',
+      args: ['-m', 'lamprey.mcp_server'],
+      env: {
+        LAMPREY_OUTPUT_DIR: config.outputDir || ''
+      }
+    })
