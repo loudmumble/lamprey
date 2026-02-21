@@ -6,9 +6,13 @@ to browser-based dashboards or other consumers.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+import websockets
 
 
 @dataclass
@@ -64,8 +68,7 @@ class StreamServer:
     """WebSocket-based streaming server for real-time analysis output.
 
     Manages client connections, subscriptions, and message broadcasting.
-    This is the synchronous control plane — actual WebSocket I/O
-    requires an async runtime (not included to keep dependencies light).
+    Runs a real async WebSocket server in a background thread.
     """
 
     def __init__(self, host: str = "127.0.0.1", port: int = 8765) -> None:
@@ -74,6 +77,12 @@ class StreamServer:
         self.clients: dict[str, WSClient] = {}
         self._message_log: list[WSMessage] = []
         self._running = False
+        self._ws_clients: set[Any] = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+        self._server: Any = None
+        self._events_broadcast: int = 0
+        self._started_event: Optional[threading.Event] = None
 
     def add_client(self, client_id: str) -> WSClient:
         """Register a new client connection.
@@ -102,6 +111,17 @@ class StreamServer:
             return True
         return False
 
+    async def _handler(self, websocket: Any) -> None:
+        """Handle a WebSocket client connection."""
+        self._ws_clients.add(websocket)
+        try:
+            async for _message in websocket:
+                pass  # Keep connection alive; clients are consumers
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        finally:
+            self._ws_clients.discard(websocket)
+
     def broadcast(self, message: WSMessage) -> list[str]:
         """Broadcast a message to all subscribed clients.
 
@@ -112,11 +132,31 @@ class StreamServer:
             List of client_ids that received the message.
         """
         self._message_log.append(message)
+        self._events_broadcast += 1
         recipients = []
         for cid, client in self.clients.items():
             if client.is_subscribed(message.event):
                 client.message_count += 1
                 recipients.append(cid)
+
+        # Send to real WebSocket connections
+        if self._ws_clients and self._loop and self._running:
+            json_msg = message.to_json()
+
+            async def _send_all() -> None:
+                disconnected: set[Any] = set()
+                for ws in list(self._ws_clients):
+                    try:
+                        await ws.send(json_msg)
+                    except Exception:
+                        disconnected.add(ws)
+                self._ws_clients -= disconnected
+
+            try:
+                asyncio.run_coroutine_threadsafe(_send_all(), self._loop)
+            except Exception:
+                pass
+
         return recipients
 
     def get_client_count(self) -> int:
@@ -137,21 +177,83 @@ class StreamServer:
             "running": self._running,
         }
 
+    def status(self) -> dict:
+        """Return server status with WebSocket connection info."""
+        return {
+            "running": self._running,
+            "port": self.port,
+            "connected_clients": len(self._ws_clients),
+            "events_broadcast": self._events_broadcast,
+        }
+
     def start(self) -> dict:
-        """Mark the server as running (actual I/O is async).
+        """Start the WebSocket server in a background thread.
 
         Returns:
             Server info dict.
         """
         self._running = True
+        self._loop = asyncio.new_event_loop()
+        self._started_event = threading.Event()
+
+        async def _run_server() -> None:
+            self._server = await websockets.serve(self._handler, self.host, self.port)
+            # Signal that the server is bound and ready
+            self._started_event.set()
+            # Keep running until the server is closed
+            await self._server.wait_closed()
+
+        def _thread_target() -> None:
+            asyncio.set_event_loop(self._loop)
+            try:
+                self._loop.run_until_complete(_run_server())
+            except Exception:
+                pass
+
+        self._thread = threading.Thread(target=_thread_target, daemon=True)
+        self._thread.start()
+
+        # Wait for the server to actually bind before returning
+        self._started_event.wait(timeout=5.0)
+
         return self.get_server_info()
 
     def stop(self) -> dict:
-        """Mark the server as stopped.
+        """Stop the WebSocket server and clean up.
 
         Returns:
             Server info dict.
         """
         self._running = False
+
+        if self._server and self._loop and not self._loop.is_closed():
+            # Close all WebSocket connections and the server
+            async def _shutdown() -> None:
+                for ws in list(self._ws_clients):
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                self._server.close()
+                await self._server.wait_closed()
+
+            try:
+                future = asyncio.run_coroutine_threadsafe(_shutdown(), self._loop)
+                future.result(timeout=5.0)
+            except Exception:
+                pass
+
+            self._loop.call_soon_threadsafe(self._loop.stop)
+
+        if self._thread:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+        if self._loop and not self._loop.is_closed():
+            self._loop.close()
+        self._loop = None
+        self._server = None
+
+        self._ws_clients.clear()
         self.clients.clear()
         return self.get_server_info()

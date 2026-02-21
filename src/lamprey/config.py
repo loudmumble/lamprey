@@ -25,9 +25,6 @@ class LampreyConfig(BaseModel):
         default="eth0", description="Network interface for live capture"
     )
     bpf_filter: str = Field(default="", description="BPF filter expression")
-    ollama_url: str = Field(
-        default="http://localhost:11434", description="Ollama API endpoint"
-    )
     output_format: OutputFormat = Field(
         default=OutputFormat.JSON, description="Output format"
     )

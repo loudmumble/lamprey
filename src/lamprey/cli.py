@@ -6,6 +6,7 @@ credential scanning, and report generation.
 
 from __future__ import annotations
 
+import signal
 from pathlib import Path
 
 import click
@@ -147,14 +148,27 @@ def hosts(ctx: click.Context, pcap_file: Path) -> None:
 @click.option("--port", default=8765, type=int, help="WebSocket bind port")
 @click.pass_context
 def serve(ctx: click.Context, host: str, port: int) -> None:
-    """Start the real-time streaming server (stub)."""
+    """Start the real-time streaming server."""
     server = StreamServer(host=host, port=port)
     info = server.start()
-    click.echo(
-        f"Lamprey streaming server configured: ws://{info['host']}:{info['port']}"
-    )
-    click.echo("Note: Full async WebSocket server requires 'websockets' package.")
+    click.echo(f"Streaming server started on ws://{info['host']}:{info['port']}")
     click.echo("Use Ctrl+C to stop.")
+
+    def _shutdown(signum: int, frame: object) -> None:
+        click.echo("\nShutting down...")
+        server.stop()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    try:
+        signal.pause()
+    except AttributeError:
+        import time
+
+        while server._running:
+            time.sleep(1)
 
 
 if __name__ == "__main__":

@@ -78,7 +78,6 @@ from tests.conftest import build_pcap, build_raw_packet
 class TestLampreyConfig:
     def test_defaults(self, default_config):
         assert default_config.interface == "eth0"
-        assert default_config.ollama_url == "http://localhost:11434"
         assert default_config.output_format == OutputFormat.JSON
         assert default_config.max_packets == 10000
         assert default_config.anomaly_threshold == 2.0

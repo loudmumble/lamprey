@@ -7,9 +7,17 @@ headers without requiring scapy at import time.
 from __future__ import annotations
 
 import struct
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+try:
+    from scapy.all import sniff as scapy_sniff, IP, TCP, UDP, DNS, Raw
+
+    HAS_SCAPY = True
+except ImportError:
+    HAS_SCAPY = False
 
 # PCAP file magic numbers
 PCAP_MAGIC_LE = 0xA1B2C3D4
@@ -392,25 +400,72 @@ class PacketCapture:
 
         return packet
 
-    def attach_interface(self, interface: str, bpf_filter: str = "") -> dict:
-        """Configure live capture on a network interface.
+    def attach_interface(
+        self,
+        interface: str,
+        bpf_filter: str = "",
+        packet_limit: Optional[int] = None,
+        timeout: Optional[int] = None,
+    ) -> dict:
+        """Configure and optionally start live capture on a network interface.
 
-        This is a configuration stub — actual capture requires scapy
-        (optional dependency) at runtime.
+        When called without packet_limit/timeout, returns a configuration dict.
+        When called with either parameter, performs actual live capture using
+        scapy and returns captured packet results.
 
         Args:
             interface: Network interface name (e.g., 'eth0').
             bpf_filter: Optional BPF filter expression.
+            packet_limit: Max packets to capture (triggers live capture).
+            timeout: Capture timeout in seconds (triggers live capture).
 
         Returns:
-            Configuration dict describing the capture setup.
+            Configuration dict or capture results dict.
+
+        Raises:
+            RuntimeError: If live capture requested but scapy is not installed.
         """
-        return {
+        config = {
             "status": "configured",
             "interface": interface,
             "bpf_filter": bpf_filter or "(none)",
             "backend": "scapy",
             "requires": "pip install lamprey[live]",
+        }
+
+        if packet_limit is None and timeout is None:
+            return config
+
+        # Live capture requested — scapy required
+        if not HAS_SCAPY:
+            raise RuntimeError(
+                "Live capture requires scapy. Install with: pip install lamprey[live]"
+            )
+
+        captured: list[ParsedPacket] = []
+
+        def _callback(pkt: object) -> None:
+            raw_data = bytes(pkt)
+            ts = float(pkt.time) if hasattr(pkt, "time") else time.time()
+            parsed = self._parse_packet(raw_data, ts)
+            captured.append(parsed)
+            self.packets.append(parsed)
+
+        sniff_kwargs: dict = {"iface": interface, "prn": _callback}
+        if packet_limit is not None:
+            sniff_kwargs["count"] = packet_limit
+        if timeout is not None:
+            sniff_kwargs["timeout"] = timeout
+        if bpf_filter:
+            sniff_kwargs["filter"] = bpf_filter
+
+        scapy_sniff(**sniff_kwargs)
+
+        return {
+            "status": "completed",
+            "interface": interface,
+            "packets_captured": len(captured),
+            "packets": captured,
         }
 
     def packet_summary(self, packet: ParsedPacket) -> dict:

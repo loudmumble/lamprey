@@ -211,21 +211,6 @@ class TrafficReporter:
         return output.getvalue()
 
     def _render_yaml(self, report: TrafficReport) -> str:
-        """Render report as YAML-like format (no pyyaml dependency for output)."""
-        lines = [f"title: {report.title}"]
-        lines.append(f"generated_at: {report.generated_at}")
-        lines.append(f"packet_count: {report.packet_count}")
-        lines.append(f"duration_seconds: {report.duration_seconds}")
-        lines.append("sections:")
-
-        for section in report.sections:
-            lines.append(f"  - title: {section.title}")
-            lines.append(f"    count: {section.count}")
-            if section.summary:
-                lines.append(f"    summary: {section.summary}")
-            lines.append("    data:")
-            for item in section.data:
-                parts = [f"{k}: {v}" for k, v in item.items()]
-                lines.append(f"      - {{{', '.join(parts)}}}")
-
-        return "\n".join(lines)
+        """Render report as YAML using pyyaml."""
+        import yaml
+        return yaml.dump(report.to_dict(), default_flow_style=False, sort_keys=False)
