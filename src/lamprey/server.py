@@ -1,10 +1,13 @@
+from __future__ import annotations
+import logging
+
+logger = logging.getLogger(__name__)
 """WebSocket server for real-time traffic streaming.
 
 Provides a lightweight WebSocket server that streams analysis results
 to browser-based dashboards or other consumers.
 """
 
-from __future__ import annotations
 
 import asyncio
 import json
@@ -117,8 +120,8 @@ class StreamServer:
         try:
             async for _message in websocket:
                 pass  # Keep connection alive; clients are consumers
-        except websockets.exceptions.ConnectionClosed:
-            pass
+        except websockets.exceptions.ConnectionClosed as e:
+            logger.debug("Exception caught: %s", e)
         finally:
             self._ws_clients.discard(websocket)
 
@@ -154,8 +157,8 @@ class StreamServer:
 
             try:
                 asyncio.run_coroutine_threadsafe(_send_all(), self._loop)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("Exception caught: %s", e)
 
         return recipients
 
@@ -207,8 +210,8 @@ class StreamServer:
             asyncio.set_event_loop(self._loop)
             try:
                 self._loop.run_until_complete(_run_server())
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("Exception caught: %s", e)
 
         self._thread = threading.Thread(target=_thread_target, daemon=True)
         self._thread.start()
@@ -232,16 +235,16 @@ class StreamServer:
                 for ws in list(self._ws_clients):
                     try:
                         await ws.close()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.debug("Exception caught: %s", e)
                 self._server.close()
                 await self._server.wait_closed()
 
             try:
                 future = asyncio.run_coroutine_threadsafe(_shutdown(), self._loop)
                 future.result(timeout=5.0)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("Exception caught: %s", e)
 
             self._loop.call_soon_threadsafe(self._loop.stop)
 

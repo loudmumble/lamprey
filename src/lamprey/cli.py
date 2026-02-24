@@ -1,10 +1,13 @@
+from __future__ import annotations
+import logging
+
+logger = logging.getLogger(__name__)
 """Command-line interface for Lamprey.
 
 Provides subcommands for PCAP analysis, live capture configuration,
 credential scanning, and report generation.
 """
 
-from __future__ import annotations
 
 import signal
 from pathlib import Path
@@ -173,3 +176,6 @@ def serve(ctx: click.Context, host: str, port: int) -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
