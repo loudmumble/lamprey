@@ -1,0 +1,255 @@
+// Package reporter generates traffic analysis reports in JSON, Markdown,
+// CSV, and YAML formats from analysis results across all Lamprey modules.
+package reporter
+
+import (
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/loudmumble/lamprey/internal/config"
+	"gopkg.in/yaml.v3"
+)
+
+// ReportSection is a section within a traffic report.
+type ReportSection struct {
+	Title   string                   `json:"title"`
+	Data    []map[string]interface{} `json:"data"`
+	Summary string                   `json:"summary,omitempty"`
+}
+
+// NewReportSection creates a new section.
+func NewReportSection(title string) *ReportSection {
+	return &ReportSection{Title: title}
+}
+
+// Add adds a data item to this section.
+func (s *ReportSection) Add(item map[string]interface{}) {
+	s.Data = append(s.Data, item)
+}
+
+// Count returns the number of data items.
+func (s *ReportSection) Count() int {
+	return len(s.Data)
+}
+
+// TrafficReport is a complete traffic analysis report.
+type TrafficReport struct {
+	Title           string                 `json:"title"`
+	GeneratedAt     string                 `json:"generated_at"`
+	PacketCount     int                    `json:"packet_count"`
+	DurationSeconds float64                `json:"duration_seconds"`
+	Sections        []*ReportSection       `json:"sections"`
+	Metadata        map[string]interface{} `json:"metadata,omitempty"`
+}
+
+// NewTrafficReport creates a new report.
+func NewTrafficReport(packetCount int, duration float64) *TrafficReport {
+	return &TrafficReport{
+		Title:           "Lamprey Traffic Analysis Report",
+		GeneratedAt:     time.Now().Format(time.RFC3339),
+		PacketCount:     packetCount,
+		DurationSeconds: duration,
+		Metadata:        make(map[string]interface{}),
+	}
+}
+
+// AddSection adds a section to the report.
+func (r *TrafficReport) AddSection(section *ReportSection) {
+	r.Sections = append(r.Sections, section)
+}
+
+// ToDict converts the full report to a map.
+func (r *TrafficReport) ToDict() map[string]interface{} {
+	sections := make([]map[string]interface{}, len(r.Sections))
+	for i, s := range r.Sections {
+		sections[i] = map[string]interface{}{
+			"title":   s.Title,
+			"count":   s.Count(),
+			"summary": s.Summary,
+			"data":    s.Data,
+		}
+	}
+	return map[string]interface{}{
+		"title":            r.Title,
+		"generated_at":     r.GeneratedAt,
+		"packet_count":     r.PacketCount,
+		"duration_seconds": r.DurationSeconds,
+		"metadata":         r.Metadata,
+		"sections":         sections,
+	}
+}
+
+// SummaryItem is a helper interface for items that can produce a summary map.
+type SummaryItem interface {
+	Summary() map[string]interface{}
+}
+
+// TrafficReporter generates traffic analysis reports from collected results.
+type TrafficReporter struct {
+	OutputFormat config.OutputFormat
+}
+
+// NewTrafficReporter creates a new reporter.
+func NewTrafficReporter(format config.OutputFormat) *TrafficReporter {
+	return &TrafficReporter{OutputFormat: format}
+}
+
+// BuildReportOpts contains options for building a report.
+type BuildReportOpts struct {
+	Dissections []map[string]interface{}
+	Credentials []SummaryItem
+	Anomalies   []SummaryItem
+	Hosts       []SummaryItem
+	PacketCount int
+	Duration    float64
+}
+
+// BuildReport builds a comprehensive report from all analysis results.
+func (r *TrafficReporter) BuildReport(opts BuildReportOpts) *TrafficReport {
+	report := NewTrafficReport(opts.PacketCount, opts.Duration)
+
+	if len(opts.Dissections) > 0 {
+		section := NewReportSection("Protocol Analysis")
+		protoCounts := make(map[string]int)
+		for _, d := range opts.Dissections {
+			if proto, ok := d["protocol"].(string); ok {
+				protoCounts[proto]++
+			}
+		}
+		for proto, count := range protoCounts {
+			section.Add(map[string]interface{}{"protocol": proto, "count": count})
+		}
+		section.Summary = fmt.Sprintf("%d packets analyzed, %d protocols detected", len(opts.Dissections), len(protoCounts))
+		report.AddSection(section)
+	}
+
+	if len(opts.Credentials) > 0 {
+		section := NewReportSection("Credential Detections")
+		for _, c := range opts.Credentials {
+			section.Add(c.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d credential(s) detected", len(opts.Credentials))
+		report.AddSection(section)
+	}
+
+	if len(opts.Anomalies) > 0 {
+		section := NewReportSection("Anomalies")
+		for _, a := range opts.Anomalies {
+			section.Add(a.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d anomaly/anomalies detected", len(opts.Anomalies))
+		report.AddSection(section)
+	}
+
+	if len(opts.Hosts) > 0 {
+		section := NewReportSection("Host Discovery")
+		for _, h := range opts.Hosts {
+			section.Add(h.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d host(s) discovered", len(opts.Hosts))
+		report.AddSection(section)
+	}
+
+	return report
+}
+
+// Render renders a report to the configured output format.
+func (r *TrafficReporter) Render(report *TrafficReport) string {
+	switch r.OutputFormat {
+	case config.FormatJSON:
+		return r.renderJSON(report)
+	case config.FormatTable:
+		return r.renderMarkdown(report)
+	case config.FormatCSV:
+		return r.renderCSV(report)
+	case config.FormatYAML:
+		return r.renderYAML(report)
+	default:
+		return r.renderJSON(report)
+	}
+}
+
+func (r *TrafficReporter) renderJSON(report *TrafficReport) string {
+	data, err := json.MarshalIndent(report.ToDict(), "", "  ")
+	if err != nil {
+		return fmt.Sprintf(`{"error": "%s"}`, err.Error())
+	}
+	return string(data)
+}
+
+func (r *TrafficReporter) renderMarkdown(report *TrafficReport) string {
+	var lines []string
+	lines = append(lines, fmt.Sprintf("# %s", report.Title), "")
+	lines = append(lines, fmt.Sprintf("**Generated**: %s", report.GeneratedAt))
+	lines = append(lines, fmt.Sprintf("**Packets**: %d", report.PacketCount))
+	lines = append(lines, fmt.Sprintf("**Duration**: %.2fs", report.DurationSeconds))
+	lines = append(lines, "")
+
+	for _, section := range report.Sections {
+		lines = append(lines, fmt.Sprintf("## %s", section.Title))
+		if section.Summary != "" {
+			lines = append(lines, fmt.Sprintf("*%s*", section.Summary))
+		}
+		lines = append(lines, "")
+
+		if len(section.Data) > 0 {
+			headers := make([]string, 0)
+			for k := range section.Data[0] {
+				headers = append(headers, k)
+			}
+			lines = append(lines, "| "+strings.Join(headers, " | ")+" |")
+			dashes := make([]string, len(headers))
+			for i := range dashes {
+				dashes[i] = "---"
+			}
+			lines = append(lines, "| "+strings.Join(dashes, " | ")+" |")
+			for _, row := range section.Data {
+				vals := make([]string, len(headers))
+				for i, h := range headers {
+					vals[i] = fmt.Sprintf("%v", row[h])
+				}
+				lines = append(lines, "| "+strings.Join(vals, " | ")+" |")
+			}
+			lines = append(lines, "")
+		}
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+func (r *TrafficReporter) renderCSV(report *TrafficReport) string {
+	var sb strings.Builder
+	writer := csv.NewWriter(&sb)
+
+	for _, section := range report.Sections {
+		writer.Write([]string{fmt.Sprintf("# %s", section.Title)})
+		if len(section.Data) > 0 {
+			headers := make([]string, 0)
+			for k := range section.Data[0] {
+				headers = append(headers, k)
+			}
+			writer.Write(headers)
+			for _, row := range section.Data {
+				vals := make([]string, len(headers))
+				for i, h := range headers {
+					vals[i] = fmt.Sprintf("%v", row[h])
+				}
+				writer.Write(vals)
+			}
+		}
+		writer.Write([]string{})
+	}
+	writer.Flush()
+	return sb.String()
+}
+
+func (r *TrafficReporter) renderYAML(report *TrafficReport) string {
+	data, err := yaml.Marshal(report.ToDict())
+	if err != nil {
+		return fmt.Sprintf("error: %s", err.Error())
+	}
+	return string(data)
+}

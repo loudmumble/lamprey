@@ -10,8 +10,8 @@ startCommand:
     outputDir: "./lamprey-data"
   commandFunction: |-
     (config) => ({
-      command: 'python',
-      args: ['-m', 'lamprey.mcp_server'],
+      command: './build/lamprey',
+      args: ['serve'],
       env: {
         LAMPREY_OUTPUT_DIR: config.outputDir || ''
       }
