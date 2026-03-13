@@ -376,7 +376,7 @@ make test
 go test ./... -v -count=1
 ```
 
-170 tests cover all modules: config, capture (PCAP parsing, header parsing), protocol dissection, credential detection, anomaly detection, host profiling, report generation, WebSocket server, MCP tools, and CLI commands.
+171 tests cover all modules: config, capture (PCAP parsing, header parsing), protocol dissection, credential detection, anomaly detection, host profiling, report generation, WebSocket server, MCP tools, and CLI commands.
 
 ```bash
 # Short output
