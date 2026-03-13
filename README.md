@@ -1,54 +1,44 @@
 # Lamprey
 
-Real-time network traffic analysis companion. Lamprey parses PCAP files and live captures to identify protocols, detect credential leaks, profile hosts, and flag statistical anomalies. It ships as a CLI tool, a Python library, and an MCP server.
+Real-time network traffic analysis companion. Lamprey parses PCAP files to identify protocols, detect credential leaks, profile hosts, and flag statistical anomalies. It ships as a single static binary (Go, no CGO) and an MCP server.
 
 Part of the 11-tool AI Attack Suite. Feeds traffic analysis to Sentinel for host correlation and Aegis for behavioral detection.
+
+> **Version 0.3.0-beta.1** -- This is pre-release software under active development.
 
 ---
 
 ## Features
 
-- **PCAP analysis** -- load and parse `.pcap` files with a pure-Python parser (no scapy required for offline work)
+- **PCAP analysis** -- load and parse `.pcap` files with a pure-Go parser (no libpcap/CGO required)
 - **Protocol dissection** -- identifies HTTP, HTTPS, SSH, FTP, SMTP, IMAP, POP3, Telnet, MySQL, PostgreSQL, and Redis by port mapping and payload signature matching
 - **Credential detection** -- scans cleartext payloads for passwords, Bearer tokens, Basic auth, API keys, session cookies, AWS access keys, private key headers, database URIs, and generic secrets
 - **Anomaly detection** -- statistical baseline tracking per flow; flags volume spikes, port scans, unusual ports, payload size deviations, and timing anomalies
 - **Host profiling** -- builds per-IP profiles with open ports, OS hints (from TTL), MAC addresses, peer relationships, and packet counts
 - **Report generation** -- outputs in JSON, Markdown table, CSV, or YAML
-- **WebSocket streaming server** -- broadcasts analysis events to connected clients in real time
-- **MCP server** -- exposes `analyze`, `credentials`, and `hosts` as MCP tools for AI agent integration
-- **Live capture** -- optional scapy-backed live capture on any network interface (requires `lamprey[live]`)
-- **Standalone binary** -- buildable as a single-file executable via PyInstaller
+- **WebSocket streaming server** -- broadcasts analysis events to connected clients in real time via gorilla/websocket
+- **MCP server** -- exposes `analyze`, `credentials`, `hosts`, and `report` as MCP tools for AI agent integration (stdio transport)
+- **Standalone binary** -- single static binary via `go build` with `CGO_ENABLED=0`
 
 ---
 
 ## Installation
 
-**Prerequisites:** Python 3.10 or later.
+**Prerequisites:** Go 1.24 or later.
 
 ```bash
-# Clone and install in editable mode
+# Clone and build
 git clone <repo-url>
 cd lamprey
-pip install -e .
+make build-local
+# Output: build/lamprey
 ```
 
-**With live capture support** (requires scapy):
-
-```bash
-pip install -e ".[live]"
-```
-
-**Development dependencies** (pytest):
-
-```bash
-pip install -e ".[dev]"
-```
-
-**Build a standalone binary:**
+**Cross-compile for all platforms:**
 
 ```bash
 make build
-# Output: build/lamprey
+# Outputs: build/lamprey-linux-amd64, build/lamprey-darwin-amd64, build/lamprey-windows-amd64.exe
 ```
 
 ---
@@ -64,7 +54,7 @@ lamprey analyze traffic.pcap
 Scan for credential leaks only:
 
 ```bash
-lamprey credentials traffic.pcap
+lamprey detect traffic.pcap
 ```
 
 Discover hosts in a capture:
@@ -74,6 +64,12 @@ lamprey hosts traffic.pcap
 ```
 
 Start the real-time WebSocket streaming server:
+
+```bash
+lamprey stream
+```
+
+Start the MCP server (stdio transport):
 
 ```bash
 lamprey serve
@@ -95,9 +91,9 @@ lamprey analyze [OPTIONS] PCAP_FILE
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--format [json\|table\|csv\|yaml]` | `json` | Output format for the report |
-| `--credentials / --no-credentials` | enabled | Scan payloads for credential leaks |
-| `--anomalies / --no-anomalies` | enabled | Run statistical anomaly detection |
+| `--format string` | `json` | Output format: `json`, `table`, `csv`, `yaml` |
+| `--credentials` | `true` | Scan payloads for credential leaks |
+| `--anomalies` | `true` | Run statistical anomaly detection |
 
 **Examples:**
 
@@ -106,10 +102,10 @@ lamprey analyze [OPTIONS] PCAP_FILE
 lamprey analyze capture.pcap
 
 # Markdown table output, skip anomaly detection
-lamprey analyze capture.pcap --format table --no-anomalies
+lamprey analyze capture.pcap --format table --anomalies=false
 
 # CSV output, credentials only
-lamprey analyze capture.pcap --format csv --no-anomalies
+lamprey analyze capture.pcap --format csv --anomalies=false
 
 # YAML output
 lamprey analyze capture.pcap --format yaml
@@ -117,26 +113,26 @@ lamprey analyze capture.pcap --format yaml
 
 ---
 
-### `lamprey credentials`
+### `lamprey detect`
 
 Focused credential scan. Prints each finding with severity, type, a redacted value hint, and the source/destination.
 
 ```
-lamprey credentials [OPTIONS] PCAP_FILE
+lamprey detect [OPTIONS] PCAP_FILE
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--redact / --no-redact` | enabled | Redact matched values in output (keeps first 4 chars) |
+| `--redact` | `true` | Redact matched values in output (keeps first 4 chars) |
 
 **Examples:**
 
 ```bash
 # Scan with redaction (default)
-lamprey credentials capture.pcap
+lamprey detect capture.pcap
 
 # Show full matched values (use with caution)
-lamprey credentials capture.pcap --no-redact
+lamprey detect capture.pcap --redact=false
 ```
 
 **Detected credential types:**
@@ -173,30 +169,42 @@ No additional options. OS hints are derived from IP TTL values:
 
 ---
 
-### `lamprey serve`
+### `lamprey stream`
 
-Start the WebSocket streaming server. Clients connect and receive broadcast events as JSON.
+Start the WebSocket streaming server. Clients connect to `/ws` and receive broadcast events as JSON.
 
 ```
-lamprey serve [OPTIONS]
+lamprey stream [OPTIONS]
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host TEXT` | `127.0.0.1` | Bind address for the WebSocket server |
-| `--port INTEGER` | `8765` | Bind port |
+| `--host string` | `127.0.0.1` | Bind address for the WebSocket server |
+| `--port int` | `8765` | Bind port |
 
 **Examples:**
 
 ```bash
 # Default (localhost only)
-lamprey serve
+lamprey stream
 
 # Listen on all interfaces
-lamprey serve --host 0.0.0.0 --port 9000
+lamprey stream --host 0.0.0.0 --port 9000
 ```
 
 Stop with `Ctrl+C` or `SIGTERM`.
+
+---
+
+### `lamprey serve`
+
+Start the MCP server using stdio JSON-RPC transport. Reads requests from stdin, writes responses to stdout.
+
+```
+lamprey serve
+```
+
+No additional options. See the [MCP Server](#mcp-server) section for protocol details.
 
 ---
 
@@ -211,72 +219,72 @@ Stop with `Ctrl+C` or `SIGTERM`.
 
 ## Configuration
 
-Lamprey uses `LampreyConfig` (Pydantic model) for all runtime settings. There is no config file by default; settings are passed via CLI flags or set programmatically when using the Python API.
+Lamprey uses `LampreyConfig` (Go struct with yaml/json tags) for all runtime settings. Settings are passed via CLI flags or set programmatically when embedding the library.
 
 **Available configuration fields:**
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `interface` | str | `eth0` | Network interface for live capture |
-| `bpf_filter` | str | `""` | BPF filter expression (e.g. `tcp port 80`) |
+| `interface` | string | `eth0` | Network interface (reserved for future live capture) |
+| `bpf_filter` | string | `""` | BPF filter expression (reserved for future live capture) |
 | `output_format` | OutputFormat | `json` | Report output format |
-| `pcap_path` | Path or None | `None` | Path to PCAP file (None = live mode) |
-| `max_packets` | int | `10000` | Max packets to capture or analyze |
-| `anomaly_threshold` | float | `2.0` | Standard deviation multiplier for anomaly flagging |
-| `credential_scan` | bool | `True` | Enable credential detection |
-| `ws_host` | str | `127.0.0.1` | WebSocket server bind host |
+| `pcap_path` | string | `""` | Path to PCAP file |
+| `max_packets` | int | `10000` | Max packets to analyze |
+| `anomaly_threshold` | float64 | `2.0` | Standard deviation multiplier for anomaly flagging |
+| `credential_scan` | bool | `true` | Enable credential detection |
+| `ws_host` | string | `127.0.0.1` | WebSocket server bind host |
 | `ws_port` | int | `8765` | WebSocket server bind port |
-
-**Environment variable (MCP/Smithery):**
-
-| Variable | Description |
-|----------|-------------|
-| `LAMPREY_OUTPUT_DIR` | Directory for analysis reports when running as an MCP server |
 
 ---
 
 ## Architecture
 
 ```
-src/lamprey/
-  __init__.py       -- Package version and public API exports
-  cli.py            -- Click CLI: analyze, credentials, hosts, serve commands
-  config.py         -- LampreyConfig (Pydantic), OutputFormat enum
-  capture.py        -- PCAP parser, Ethernet/IP/TCP header structs, live capture via scapy
-  dissector.py      -- Protocol identification by port map and payload signatures
-  detector.py       -- Credential and sensitive data detection via regex patterns
-  anomaly.py        -- Statistical anomaly detection with per-flow baselines
-  target.py         -- Host profiling: services, OS hints, peer tracking
-  reporter.py       -- Report assembly and rendering (JSON, Markdown, CSV, YAML)
-  server.py         -- WebSocket streaming server (asyncio + websockets)
-  mcp_server.py     -- MCP server exposing analyze/credentials/hosts as tools
+cmd/lamprey/cmd/
+  root.go          -- Cobra root command, version
+  analyze.go       -- analyze subcommand: full PCAP analysis + report
+  detect.go        -- detect subcommand: credential-focused scan
+  hosts.go         -- hosts subcommand: host discovery and profiling
+  stream.go        -- stream subcommand: WebSocket streaming server
+  serve.go         -- serve subcommand: MCP server (stdio JSON-RPC)
+
+internal/
+  config/          -- LampreyConfig struct, OutputFormat enum
+  capture/         -- PCAP parser, Ethernet/IP/TCP header structs
+  dissector/       -- Protocol identification by port map and payload signatures
+  detector/        -- Credential and sensitive data detection via regex patterns
+  anomaly/         -- Statistical anomaly detection with per-flow baselines
+  target/          -- Host profiling: services, OS hints, peer tracking
+  reporter/        -- Report assembly and rendering (JSON, Markdown, CSV, YAML)
+  stream/          -- WebSocket streaming server (gorilla/websocket)
+  mcp/             -- MCP tool definitions and execution logic
 ```
 
 ### Module responsibilities
 
-**`capture.py`**
-Pure-Python PCAP file parser. Reads the global header, iterates packet records, and parses Ethernet, IPv4, and TCP headers into typed dataclasses (`EthernetFrame`, `IPHeader`, `TCPHeader`, `ParsedPacket`). Supports little-endian, big-endian, and nanosecond-resolution PCAP formats. Live capture is handled by `PacketCapture.attach_interface()`, which wraps scapy's `sniff()` when the `lamprey[live]` extra is installed.
+**`capture/`**
+Pure-Go PCAP file parser. Reads the global header, iterates packet records, and parses Ethernet, IPv4, and TCP headers into typed structs (`EthernetFrame`, `IPHeader`, `TCPHeader`, `ParsedPacket`). Supports little-endian, big-endian, and nanosecond-resolution PCAP formats. Built with `encoding/binary`, no CGO or libpcap required.
 
-**`dissector.py`**
-`ProtocolDissector` identifies application-layer protocols using two strategies: well-known port mapping (e.g. port 443 = HTTPS) and payload signature matching (e.g. `SSH-2.0` banner = SSH with 0.99 confidence). Signature matching takes priority by default. Returns `DissectionResult` with protocol, confidence score, detection method, and metadata.
+**`dissector/`**
+`ProtocolDissector` identifies application-layer protocols using two strategies: well-known port mapping (e.g. port 443 = HTTPS, confidence 0.6) and payload signature matching (e.g. `SSH-2.0` banner = SSH, confidence 0.99). Signature matching takes priority by default. Returns `DissectionResult` with protocol, confidence score, detection method, and metadata.
 
-**`detector.py`**
+**`detector/`**
 `CredentialDetector` scans raw payload bytes against a library of compiled regex patterns. Each match produces a `CredentialFinding` with type, severity, redacted value hint, and source/destination coordinates. Redaction keeps the first 4 characters and masks the rest.
 
-**`anomaly.py`**
-`AnomalyDetector` maintains per-flow running statistics (mean, variance, stddev) for payload size and inter-packet timing. Flags deviations beyond a configurable standard deviation threshold. Also detects new connections, unusual destination ports (above 1024 and not in the common port set), and port scans (source IP contacting more than 20 distinct ports).
+**`anomaly/`**
+`AnomalyDetector` maintains per-flow running statistics (mean, variance, stddev) for payload size and inter-packet timing. Flags deviations beyond a configurable standard deviation threshold. Also detects new connections, unusual destination ports (above 1024 and not in the common port set), and port scans (source IP contacting more than 20 distinct ports). Thread-safe via `sync.Mutex`.
 
-**`target.py`**
-`TargetIdentifier` builds `HostProfile` objects for every IP seen in traffic. Tracks open ports as `ServiceInfo` records, infers OS family from TTL, records MAC addresses from Ethernet headers, and maintains a peer set of communicating IPs.
+**`target/`**
+`TargetIdentifier` builds `HostProfile` objects for every IP seen in traffic. Tracks open ports as `ServiceInfo` records, infers OS family from TTL, records MAC addresses from Ethernet headers, and maintains a peer set of communicating IPs. Thread-safe via `sync.Mutex`.
 
-**`reporter.py`**
+**`reporter/`**
 `TrafficReporter` assembles results from all modules into a `TrafficReport` and renders it to the configured format. The `table` format produces Markdown with section headers and pipe tables.
 
-**`server.py`**
-`StreamServer` runs a real asyncio WebSocket server in a background thread. Supports client subscription filtering. `broadcast()` is thread-safe and delivers messages to all connected WebSocket clients.
+**`stream/`**
+`StreamServer` runs a real WebSocket server using gorilla/websocket in a background goroutine. Supports client subscription filtering. `Broadcast()` is thread-safe and delivers messages to all connected WebSocket clients on the `/ws` endpoint.
 
-**`mcp_server.py`**
-Exposes three MCP tools (`analyze`, `credentials`, `hosts`) over stdio transport. Also provides a Starlette ASGI app (`app`) for HTTP transport, compatible with Smithery. The HTTP app exposes `/health` and `/mcp` endpoints.
+**`mcp/`**
+Exposes four MCP tools (`lamprey_analyze`, `lamprey_credentials`, `lamprey_hosts`, `lamprey_report`) with `CallTool()` dispatch. The stdio transport is implemented in `cmd/lamprey/cmd/serve.go` as a JSON-RPC 2.0 loop.
 
 ---
 
@@ -284,28 +292,17 @@ Exposes three MCP tools (`analyze`, `credentials`, `hosts`) over stdio transport
 
 Lamprey can run as an MCP server, making its analysis tools available to AI agents and MCP-compatible clients.
 
-### stdio transport (default)
+### stdio transport
 
 ```bash
-python -m lamprey.mcp_server
+lamprey serve
 ```
 
-### HTTP transport (Smithery / uvicorn)
-
-```bash
-uvicorn lamprey.mcp_server:app --host 0.0.0.0 --port 8003
-```
-
-**Endpoints:**
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/health` | Health check, returns `{"status": "ok"}` |
-| GET, POST, DELETE | `/mcp` | MCP streamable HTTP endpoint |
+The server reads JSON-RPC 2.0 requests from stdin and writes responses to stdout. Supported methods: `initialize`, `tools/list`, `tools/call`, `notifications/initialized`.
 
 ### MCP tools
 
-**`analyze`**
+**`lamprey_analyze`**
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -314,18 +311,25 @@ uvicorn lamprey.mcp_server:app --host 0.0.0.0 --port 8003
 | `credentials` | boolean | no | `true` | Scan for credentials |
 | `anomalies` | boolean | no | `true` | Detect anomalies |
 
-**`credentials`**
+**`lamprey_credentials`**
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `pcap_file` | string | yes | | Path to PCAP file |
 | `redact` | boolean | no | `true` | Redact matched values |
 
-**`hosts`**
+**`lamprey_hosts`**
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `pcap_file` | string | yes | | Path to PCAP file |
+
+**`lamprey_report`**
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `pcap_file` | string | yes | | Path to PCAP file |
+| `format` | string | no | `json` | Output format: `json`, `table`, `csv`, `yaml` |
 
 ### Smithery configuration
 
@@ -362,86 +366,24 @@ Clients with no active subscriptions receive all events. Clients can subscribe t
 
 ---
 
-## Python API
-
-```python
-from pathlib import Path
-from lamprey.capture import PacketCapture
-from lamprey.dissector import ProtocolDissector
-from lamprey.detector import CredentialDetector
-from lamprey.anomaly import AnomalyDetector
-from lamprey.target import TargetIdentifier
-from lamprey.reporter import TrafficReporter
-from lamprey.config import OutputFormat
-
-# Load a PCAP
-capture = PacketCapture()
-packets = capture.load_pcap(Path("traffic.pcap"))
-
-# Dissect protocols
-dissector = ProtocolDissector()
-dissections = dissector.dissect_many(packets)
-
-# Scan for credentials
-detector = CredentialDetector(redact=True)
-findings = detector.scan_many(packets)
-
-# Detect anomalies (threshold = 2.0 std deviations)
-ad = AnomalyDetector(threshold=2.0)
-anomalies = ad.analyze_many(packets)
-
-# Profile hosts
-ti = TargetIdentifier()
-ti.process_many(packets)
-hosts = ti.get_all_hosts()
-
-# Build and render a report
-reporter = TrafficReporter(output_format=OutputFormat.JSON)
-duration = packets[-1].timestamp - packets[0].timestamp if packets else 0.0
-report = reporter.build_report(
-    dissections=dissections,
-    credentials=findings or None,
-    anomalies=anomalies or None,
-    hosts=hosts or None,
-    packet_count=len(packets),
-    duration=duration,
-)
-print(reporter.render(report))
-```
-
-**Live capture** (requires `pip install lamprey[live]`):
-
-```python
-capture = PacketCapture()
-result = capture.attach_interface(
-    interface="eth0",
-    bpf_filter="tcp port 80",
-    packet_limit=100,
-    timeout=30,
-)
-print(f"Captured {result['packets_captured']} packets")
-```
-
----
-
 ## Testing
 
 ```bash
 # Run the full test suite
 make test
 
-# Or directly with pytest
-python3 -m pytest tests/ -q
+# Or directly with go test
+go test ./... -v -count=1
 ```
 
-136 tests cover all modules: config, capture (PCAP parsing, header parsing, live capture), protocol dissection, credential detection, anomaly detection, host profiling, report generation, WebSocket server, and the CLI commands.
+170 tests cover all modules: config, capture (PCAP parsing, header parsing), protocol dissection, credential detection, anomaly detection, host profiling, report generation, WebSocket server, MCP tools, and CLI commands.
 
 ```bash
-# Verbose output
-python3 -m pytest tests/ -v
+# Short output
+make test-short
 
-# Run a specific test class
-python3 -m pytest tests/test_alpha.py::TestCredentialDetector -v
+# Run a specific package
+go test ./internal/detector/ -v
 ```
 
 ---
@@ -450,14 +392,12 @@ python3 -m pytest tests/test_alpha.py::TestCredentialDetector -v
 
 | Component | Library / Tool |
 |-----------|---------------|
-| CLI | Click 8+ |
-| Configuration | Pydantic 2+ |
-| PCAP parsing | Pure Python (stdlib `struct`) |
-| Live capture | scapy 2.5+ (optional, `lamprey[live]`) |
-| YAML output | PyYAML 6+ |
-| WebSocket server | websockets 13+ |
-| MCP server | mcp 1+ |
-| HTTP transport | Starlette + uvicorn (optional) |
-| Binary build | PyInstaller |
-| Tests | pytest 8+, pytest-asyncio 0.23+ |
-| Python | 3.10+ |
+| Language | Go 1.24 |
+| CLI | Cobra (spf13/cobra) |
+| Configuration | Go structs with yaml/json tags |
+| PCAP parsing | Pure Go (`encoding/binary`) |
+| YAML output | gopkg.in/yaml.v3 |
+| WebSocket server | gorilla/websocket |
+| MCP server | Custom JSON-RPC 2.0 over stdio |
+| Build | `go build`, `CGO_ENABLED=0` |
+| Tests | `go test` (stdlib) |
