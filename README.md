@@ -24,6 +24,8 @@ Part of the 11-tool AI Attack Suite. Feeds traffic analysis to Sentinel for host
 
 ## Installation
 
+**Quick start:** `./install.sh` (or `./install.sh --install` to add to PATH)
+
 **Prerequisites:** Go 1.24 or later.
 
 ```bash
