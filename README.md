@@ -24,24 +24,55 @@ Part of the 11-tool AI Attack Suite. Feeds traffic analysis to Sentinel for host
 
 ## Installation
 
-**Quick start:** `./install.sh` (or `./install.sh --install` to add to PATH)
+**Quick start** (recommended — auto-detects OS):
+```bash
+./install.sh              # build only
+./install.sh --install    # build + copy to /usr/local/bin/
+```
 
-**Prerequisites:** Go 1.24 or later.
+## Manual Build
+
+### Arch Linux
 
 ```bash
-# Clone and build
+# 1. Install Go (1.24+)
+sudo pacman -S --needed go git base-devel
+go version
+
+# 2. Clone and build
 git clone <repo-url>
 cd lamprey
-make build-local
-# Output: build/lamprey
+make build-local    # → build/lamprey  (current platform only)
+
+# 3. Verify
+./build/lamprey --version
+
+# 4. Install to PATH (optional)
+sudo cp build/lamprey /usr/local/bin/lamprey
 ```
 
-**Cross-compile for all platforms:**
+### Debian / Ubuntu / Kali
 
 ```bash
-make build
-# Outputs: build/lamprey-linux-amd64, build/lamprey-darwin-amd64, build/lamprey-windows-amd64.exe
+# 1. Install Go (1.24+ required — apt ships an older version on most releases, use snap)
+sudo apt install -y snapd git build-essential
+sudo snap install go --classic
+# Alternatively, download directly: https://go.dev/dl/
+go version
+
+# 2. Clone and build
+git clone <repo-url>
+cd lamprey
+make build-local    # → build/lamprey  (current platform only)
+
+# 3. Verify
+./build/lamprey --version
+
+# 4. Install to PATH (optional)
+sudo cp build/lamprey /usr/local/bin/lamprey
 ```
+
+Note: `make build` cross-compiles for **all platforms** (linux/amd64, darwin/amd64, windows/amd64) and does **not** produce a local binary. Use `make build-local` when you only need to build and run on the current machine.
 
 ---
 
