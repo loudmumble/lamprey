@@ -6,7 +6,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/loudmumble/lamprey/internal/stream"
+	"github.com/loudmumble/lamprey/pkg/stream"
 	"github.com/spf13/cobra"
 )
 

@@ -4,13 +4,13 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/loudmumble/lamprey/internal/anomaly"
-	"github.com/loudmumble/lamprey/internal/capture"
-	"github.com/loudmumble/lamprey/internal/config"
-	"github.com/loudmumble/lamprey/internal/detector"
-	"github.com/loudmumble/lamprey/internal/dissector"
-	"github.com/loudmumble/lamprey/internal/reporter"
-	"github.com/loudmumble/lamprey/internal/target"
+	"github.com/loudmumble/lamprey/pkg/anomaly"
+	"github.com/loudmumble/lamprey/pkg/capture"
+	"github.com/loudmumble/lamprey/pkg/config"
+	"github.com/loudmumble/lamprey/pkg/detector"
+	"github.com/loudmumble/lamprey/pkg/dissector"
+	"github.com/loudmumble/lamprey/pkg/reporter"
+	"github.com/loudmumble/lamprey/pkg/target"
 	"github.com/spf13/cobra"
 )
 

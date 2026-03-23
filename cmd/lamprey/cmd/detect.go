@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/loudmumble/lamprey/internal/capture"
-	"github.com/loudmumble/lamprey/internal/detector"
+	"github.com/loudmumble/lamprey/pkg/capture"
+	"github.com/loudmumble/lamprey/pkg/detector"
 	"github.com/spf13/cobra"
 )
 

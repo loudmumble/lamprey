@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 
-	lampreymcp "github.com/loudmumble/lamprey/internal/mcp"
+	lampreymcp "github.com/loudmumble/lamprey/pkg/mcp"
 	"github.com/spf13/cobra"
 )
 

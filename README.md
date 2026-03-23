@@ -1,24 +1,22 @@
 # Lamprey
 
-Real-time network traffic analysis companion. Lamprey parses PCAP files to identify protocols, detect credential leaks, profile hosts, and flag statistical anomalies. It ships as a single static binary (Go, no CGO) and an MCP server.
+Real-time network traffic analysis and Intrusion Detection System (IDS). Lamprey sniffs live interfaces or parses PCAP files to identify protocols, detect credential leaks, profile hosts, and flag statistical anomalies using a high-performance pure-Go signature engine.
 
-Part of the 11-tool AI Attack Suite. Feeds traffic analysis to Sentinel for host correlation and Aegis for behavioral detection.
-
-> **Version 0.3.0-beta.1** -- This is pre-release software under active development.
+> **Version 0.5.0-RC** -- Release Candidate with Live IDS capabilities.
 
 ---
 
 ## Features
 
-- **PCAP analysis** -- load and parse `.pcap` files with a pure-Go parser (no libpcap/CGO required)
-- **Protocol dissection** -- identifies HTTP, HTTPS, SSH, FTP, SMTP, IMAP, POP3, Telnet, MySQL, PostgreSQL, and Redis by port mapping and payload signature matching
-- **Credential detection** -- scans cleartext payloads for passwords, Bearer tokens, Basic auth, API keys, session cookies, AWS access keys, private key headers, database URIs, and generic secrets
-- **Anomaly detection** -- statistical baseline tracking per flow; flags volume spikes, port scans, unusual ports, payload size deviations, and timing anomalies
-- **Host profiling** -- builds per-IP profiles with open ports, OS hints (from TTL), MAC addresses, peer relationships, and packet counts
-- **Report generation** -- outputs in JSON, Markdown table, CSV, or YAML
-- **WebSocket streaming server** -- broadcasts analysis events to connected clients in real time via gorilla/websocket
-- **MCP server** -- exposes `analyze`, `credentials`, `hosts`, and `report` as MCP tools for AI agent integration (stdio transport)
-- **Standalone binary** -- single static binary via `go build` with `CGO_ENABLED=0`
+- **Live Interface Sniffing** -- Bind to any network interface for real-time traffic monitoring (no libpcap required).
+- **IDS Signature Scanner** -- High-performance multi-pattern matching engine for detecting exploit payloads (e.g., Log4Shell).
+- **Premium Wails GUI** -- Glassmorphism dashboard with real-time packet visualization and security alerts.
+- **PCAP analysis** -- load and parse `.pcap` files with a pure-Go parser.
+- **Protocol dissection** -- identifies 10+ protocols by port and payload signatures.
+- **Credential detection** -- scans cleartext payloads for passwords, API keys, and private key headers.
+- **Anomaly detection** -- statistical baseline tracking per flow; flags volume spikes and port scans.
+- **Host profiling** -- builds per-IP profiles with services, OS hints, and peer tracking.
+- **WebSocket & Wails Bindings** -- broadcasts analysis events to connected clients and UI.
 
 ---
 

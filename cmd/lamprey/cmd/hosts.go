@@ -6,8 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/loudmumble/lamprey/internal/capture"
-	"github.com/loudmumble/lamprey/internal/target"
+	"github.com/loudmumble/lamprey/pkg/capture"
+	"github.com/loudmumble/lamprey/pkg/target"
 	"github.com/spf13/cobra"
 )
 
