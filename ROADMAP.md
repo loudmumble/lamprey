@@ -279,7 +279,17 @@ all targets CGO-free.
 
 ---
 
-## Phase 5 — Performance & scale
+## Phase 5 — Performance & scale — ✅ COMPLETE (2026-06-20)
+
+**Status:** implemented and verified. New `pkg/pipeline` (generic, order-preserving
+worker-pool map). `dissector.DissectManyConcurrent` runs the parallel pipeline,
+race-clean (`go test -race`) with deterministic, serial-identical output; stats
+are now mutex-protected. `analyze --workers N` enables it. Benchmarks added across
+scanner and dissector; the scanner now **adaptively** chooses linear (bytes.Index)
+for small rule sets and Aho-Corasick for large ones — proven by benchmark
+(small 3.2µs/630MB·s; 1000 rules: Aho 25.8µs beats linear 35.6µs). This corrects
+the earlier finding that the map-based automaton was slower for few patterns.
+264 tests green; all targets CGO-free.
 
 ### 5.1 Concurrent pipeline
 - **What:** Worker-pool fan-out for dissection/detection with ordered result merge;

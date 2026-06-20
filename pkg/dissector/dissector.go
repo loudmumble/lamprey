@@ -5,8 +5,10 @@ package dissector
 import (
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/loudmumble/lamprey/pkg/capture"
+	"github.com/loudmumble/lamprey/pkg/pipeline"
 )
 
 // AppProtocol represents a detected application-layer protocol.
@@ -126,9 +128,11 @@ func (d *DissectionResult) Summary() map[string]interface{} {
 }
 
 // ProtocolDissector identifies application-layer protocols from packets.
+// It is safe for concurrent Dissect calls.
 type ProtocolDissector struct {
 	PreferSignature bool
 	stats           map[string]int
+	mu              sync.Mutex
 }
 
 // NewProtocolDissector creates a new dissector.
@@ -166,8 +170,18 @@ func (pd *ProtocolDissector) Dissect(packet *capture.ParsedPacket) *DissectionRe
 		}
 	}
 
+	pd.mu.Lock()
 	pd.stats[string(result.Protocol)]++
+	pd.mu.Unlock()
 	return result
+}
+
+// DissectManyConcurrent dissects a batch using a worker pool, preserving order.
+// Pass workers<=0 to use a default based on CPU count.
+func (pd *ProtocolDissector) DissectManyConcurrent(packets []*capture.ParsedPacket, workers int) []*DissectionResult {
+	return pipeline.OrderedMap(packets, workers, func(p *capture.ParsedPacket) *DissectionResult {
+		return pd.Dissect(p)
+	})
 }
 
 // DissectMany dissects a batch of packets.
@@ -181,6 +195,8 @@ func (pd *ProtocolDissector) DissectMany(packets []*capture.ParsedPacket) []*Dis
 
 // GetStats returns protocol detection statistics.
 func (pd *ProtocolDissector) GetStats() map[string]int {
+	pd.mu.Lock()
+	defer pd.mu.Unlock()
 	result := make(map[string]int)
 	for k, v := range pd.stats {
 		result[k] = v
@@ -190,6 +206,8 @@ func (pd *ProtocolDissector) GetStats() map[string]int {
 
 // ResetStats clears accumulated statistics.
 func (pd *ProtocolDissector) ResetStats() {
+	pd.mu.Lock()
+	defer pd.mu.Unlock()
 	pd.stats = make(map[string]int)
 }
 

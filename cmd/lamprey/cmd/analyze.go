@@ -38,6 +38,7 @@ var (
 	analyzeAlertWebhook string
 	analyzeCarveDir     string
 	analyzeSaveFile     string
+	analyzeWorkers      int
 )
 
 var analyzeCmd = &cobra.Command{
@@ -62,9 +63,14 @@ var analyzeCmd = &cobra.Command{
 
 		fmt.Fprintf(ew, "Loaded %d packets from %s\n", len(packets), pcapPath)
 
-		// Protocol dissection
+		// Protocol dissection (concurrent when a worker count > 1 is given)
 		diss := dissector.NewProtocolDissector(true)
-		dissResults := diss.DissectMany(packets)
+		var dissResults []*dissector.DissectionResult
+		if analyzeWorkers > 1 {
+			dissResults = diss.DissectManyConcurrent(packets, analyzeWorkers)
+		} else {
+			dissResults = diss.DissectMany(packets)
+		}
 		dissections := make([]map[string]interface{}, len(dissResults))
 		for i, d := range dissResults {
 			dissections[i] = d.Summary()
@@ -288,5 +294,6 @@ func init() {
 	analyzeCmd.Flags().StringVar(&analyzeAlertWebhook, "alert-webhook", "", "POST findings as JSON to this webhook URL")
 	analyzeCmd.Flags().StringVar(&analyzeCarveDir, "carve", "", "Extract HTTP artifacts into this directory (opt-in)")
 	analyzeCmd.Flags().StringVar(&analyzeSaveFile, "save", "", "Append a session record to a JSONL store")
+	analyzeCmd.Flags().IntVar(&analyzeWorkers, "workers", 1, "Concurrent dissection workers (>1 enables the parallel pipeline)")
 	rootCmd.AddCommand(analyzeCmd)
 }

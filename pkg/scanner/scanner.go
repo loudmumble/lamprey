@@ -130,12 +130,22 @@ func (s *Scanner) ensureBuilt() {
 	s.mu.Unlock()
 }
 
-// ScanPayload scans data and returns one Finding per signature match,
-// respecting nocase/offset/depth modifiers.
+// linearThreshold is the signature count below which an all-occurrence linear
+// scan (using Go's optimized bytes.Index) beats the Aho-Corasick automaton.
+// Benchmarks show the automaton wins decisively only once many patterns exist.
+const linearThreshold = 64
+
+// ScanPayload scans data and returns one Finding per signature occurrence,
+// respecting nocase/offset/depth modifiers. It adaptively chooses the faster
+// matching strategy based on the number of signatures.
 func (s *Scanner) ScanPayload(data []byte) []Finding {
 	s.ensureBuilt()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
+	if len(s.Signatures) <= linearThreshold {
+		return s.scanLinearAllLocked(data)
+	}
 
 	var findings []Finding
 	collect := func(matches []acMatch) {
@@ -157,6 +167,40 @@ func (s *Scanner) ScanPayload(data []byte) []Finding {
 	}
 	if s.ciAuto != nil {
 		collect(s.ciAuto.scan(toLower(data)))
+	}
+	return findings
+}
+
+// scanLinearAllLocked finds every occurrence of each signature (including
+// overlapping) via bytes.Index. Caller holds the read lock. Behaviorally
+// equivalent to the automaton path; faster for small rule sets.
+func (s *Scanner) scanLinearAllLocked(data []byte) []Finding {
+	var findings []Finding
+	lower := toLower(data)
+	for _, sig := range s.Signatures {
+		if len(sig.Pattern) == 0 {
+			continue
+		}
+		hay, needle := data, sig.Pattern
+		if sig.Nocase {
+			hay, needle = lower, toLower(sig.Pattern)
+		}
+		for idx := 0; idx <= len(hay)-len(needle); {
+			off := bytes.Index(hay[idx:], needle)
+			if off < 0 {
+				break
+			}
+			pos := idx + off
+			if modifiersOK(sig, pos, len(sig.Pattern)) {
+				findings = append(findings, Finding{
+					SignatureName: sig.Name,
+					Severity:      sig.Severity,
+					Description:   sig.Description,
+					Offset:        pos,
+				})
+			}
+			idx = pos + 1 // allow overlapping matches, matching automaton semantics
+		}
 	}
 	return findings
 }
