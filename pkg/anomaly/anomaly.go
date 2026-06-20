@@ -112,12 +112,21 @@ func (a *Anomaly) Summary() map[string]interface{} {
 	}
 }
 
-// FlowKey generates a flow identifier from a packet.
+// FlowKey generates a flow identifier from a packet, including the transport
+// protocol so TCP and UDP flows on the same 4-tuple do not collide.
 func FlowKey(packet *capture.ParsedPacket) string {
-	if packet.IP == nil || packet.TCP == nil {
+	if packet.IP == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s:%d->%s:%d", packet.IP.SrcIP, packet.TCP.SrcPort, packet.IP.DstIP, packet.TCP.DstPort)
+	srcPort, dstPort, ok := packet.L4Ports()
+	if !ok {
+		return ""
+	}
+	proto := "tcp"
+	if packet.UDP != nil {
+		proto = "udp"
+	}
+	return fmt.Sprintf("%s/%s:%d->%s:%d", proto, packet.IP.SrcIP, srcPort, packet.IP.DstIP, dstPort)
 }
 
 // CommonPorts are expected ports; ports outside this set are "unusual".
@@ -184,8 +193,7 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 	}
 
 	// Unusual port detection
-	if packet.TCP != nil {
-		dstPort := packet.TCP.DstPort
+	if _, dstPort, ok := packet.L4Ports(); ok {
 		if !CommonPorts[dstPort] && dstPort > 1024 {
 			srcIP := ""
 			dstIP := ""
@@ -265,12 +273,12 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 	d.lastTimestamp[fk] = packet.Timestamp
 
 	// Port scan detection
-	if packet.IP != nil && packet.TCP != nil {
+	if _, dstPort, ok := packet.L4Ports(); ok && packet.IP != nil {
 		srcKey := packet.IP.SrcIP
 		if _, ok := d.seenPorts[srcKey]; !ok {
 			d.seenPorts[srcKey] = make(map[int]bool)
 		}
-		d.seenPorts[srcKey][packet.TCP.DstPort] = true
+		d.seenPorts[srcKey][dstPort] = true
 		if len(d.seenPorts[srcKey]) > 20 {
 			results = append(results, &Anomaly{
 				AnomalyType: TypePortScan,

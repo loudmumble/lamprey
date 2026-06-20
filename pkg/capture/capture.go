@@ -3,12 +3,14 @@
 package capture
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 )
 
@@ -17,6 +19,8 @@ const (
 	PcapMagicLE   = 0xA1B2C3D4
 	PcapMagicBE   = 0xD4C3B2A1
 	PcapMagicNSLE = 0xA1B23C4D
+	// PcapngMagic is the first 4 bytes of a PCAPNG Section Header Block.
+	PcapngMagic = 0x0A0D0D0A
 )
 
 // Ethernet constants.
@@ -145,6 +149,38 @@ func (h *TCPHeader) IsSynAck() bool {
 	return h.Flags&TCPSyn != 0 && h.Flags&TCPAck != 0
 }
 
+// UDPHeader represents a parsed UDP header.
+type UDPHeader struct {
+	SrcPort  int
+	DstPort  int
+	Length   int
+	Checksum int
+}
+
+// ParseUDPHeader parses a UDP header from raw bytes.
+func ParseUDPHeader(data []byte) (*UDPHeader, error) {
+	if len(data) < 8 {
+		return nil, fmt.Errorf("UDP header too short: %d bytes (need 8)", len(data))
+	}
+	return &UDPHeader{
+		SrcPort:  int(binary.BigEndian.Uint16(data[0:2])),
+		DstPort:  int(binary.BigEndian.Uint16(data[2:4])),
+		Length:   int(binary.BigEndian.Uint16(data[4:6])),
+		Checksum: int(binary.BigEndian.Uint16(data[6:8])),
+	}, nil
+}
+
+// IPv6 extension header numbers that are not upper-layer protocols. When the
+// Protocol/NextHeader field holds one of these, parsing must skip the extension
+// header and continue down the chain to find the upper-layer protocol.
+var ipv6ExtHeaders = map[int]bool{
+	0:  true, // Hop-by-Hop Options
+	43: true, // Routing
+	44: true, // Fragment
+	51: true, // Authentication Header
+	60: true, // Destination Options
+}
+
 // PcapGlobalHeader represents a PCAP file global header.
 type PcapGlobalHeader struct {
 	Magic        uint32
@@ -163,7 +199,20 @@ type ParsedPacket struct {
 	Ethernet  *EthernetFrame
 	IP        *IPHeader
 	TCP       *TCPHeader
+	UDP       *UDPHeader
 	Payload   []byte
+}
+
+// L4Ports returns the source and destination transport ports for the packet,
+// from TCP or UDP, and whether a transport header was present.
+func (p *ParsedPacket) L4Ports() (src, dst int, ok bool) {
+	if p.TCP != nil {
+		return p.TCP.SrcPort, p.TCP.DstPort, true
+	}
+	if p.UDP != nil {
+		return p.UDP.SrcPort, p.UDP.DstPort, true
+	}
+	return 0, 0, false
 }
 
 // FormatMAC formats 6 raw bytes as a MAC address string.
@@ -178,6 +227,65 @@ func FormatMAC(raw []byte) string {
 // FormatIP formats 4 raw bytes as a dotted-decimal IP string.
 func FormatIP(raw []byte) string {
 	return fmt.Sprintf("%d.%d.%d.%d", raw[0], raw[1], raw[2], raw[3])
+}
+
+// FormatIPv6 formats 16 raw bytes as a canonical IPv6 string.
+func FormatIPv6(raw []byte) string {
+	if len(raw) < 16 {
+		return ""
+	}
+	ip := make(net.IP, 16)
+	copy(ip, raw[:16])
+	return ip.String()
+}
+
+// ParseIPv6Header parses an IPv6 header (and its extension-header chain) from
+// raw bytes. The returned IPHeader carries the upper-layer protocol in Protocol,
+// the hop limit in TTL, and the byte length of all headers in IHL*... — instead
+// the total header length (fixed 40 + extension headers) is returned separately.
+func ParseIPv6Header(data []byte) (hdr *IPHeader, headerLen int, err error) {
+	if len(data) < 40 {
+		return nil, 0, fmt.Errorf("IPv6 header too short: %d bytes (need 40)", len(data))
+	}
+	version := int((data[0] >> 4) & 0xF)
+	if version != 6 {
+		return nil, 0, fmt.Errorf("Not IPv6: version=%d", version)
+	}
+	payloadLength := int(binary.BigEndian.Uint16(data[4:6]))
+	nextHeader := int(data[6])
+	hopLimit := int(data[8])
+	srcIP := FormatIPv6(data[8:24])  // 16-byte source address at offset 8
+	dstIP := FormatIPv6(data[24:40]) // 16-byte destination address at offset 24
+
+	// Walk the extension-header chain to find the upper-layer protocol.
+	offset := 40
+	proto := nextHeader
+	for ipv6ExtHeaders[proto] {
+		if offset+8 > len(data) {
+			break
+		}
+		nh := int(data[offset])
+		var extLen int
+		if proto == 44 {
+			// Fragment header is a fixed 8 bytes.
+			extLen = 8
+		} else {
+			// Hdr Ext Len is in 8-octet units, not counting the first 8 octets.
+			extLen = (int(data[offset+1]) + 1) * 8
+		}
+		offset += extLen
+		proto = nh
+	}
+
+	hdr = &IPHeader{
+		Version:     6,
+		TotalLength: 40 + payloadLength,
+		Protocol:    proto,
+		TTL:         hopLimit,
+		SrcIP:       srcIP,
+		DstIP:       dstIP,
+	}
+	return hdr, offset, nil
 }
 
 // ParseEthernetFrame parses an Ethernet frame header from raw bytes.
@@ -261,59 +369,122 @@ func (pc *PacketCapture) LoadPcap(path string) ([]*ParsedPacket, error) {
 	return nil, fmt.Errorf("use LoadPcapBytes for direct byte loading, or use the CLI which reads the file")
 }
 
-// LoadPcapBytes parses PCAP data from raw bytes.
+// LoadPcapBytes parses capture data (classic PCAP or PCAPNG) from raw bytes,
+// accumulating all packets into pc.Packets. Retained for backward compatibility;
+// for large captures prefer StreamPackets, which does not buffer the whole file.
 func (pc *PacketCapture) LoadPcapBytes(data []byte) ([]*ParsedPacket, error) {
-	if len(data) < 24 {
-		return nil, fmt.Errorf("PCAP data too short for global header")
+	pc.Packets = nil
+	err := pc.StreamPackets(bytes.NewReader(data), func(p *ParsedPacket) error {
+		pc.Packets = append(pc.Packets, p)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return pc.Packets, nil
+}
+
+// StreamPackets sniffs the capture format from r (classic PCAP little/big-endian,
+// nanosecond PCAP, or PCAPNG) and invokes fn for each parsed packet without
+// buffering the entire input in memory. If fn returns an error, streaming stops
+// and that error is returned.
+func (pc *PacketCapture) StreamPackets(r io.Reader, fn func(*ParsedPacket) error) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	magic, err := br.Peek(4)
+	if err != nil {
+		return fmt.Errorf("read capture magic: %w", err)
+	}
+	if binary.BigEndian.Uint32(magic) == PcapngMagic {
+		return pc.streamPcapng(br, fn)
+	}
+	return pc.streamLegacy(br, fn)
+}
+
+func (pc *PacketCapture) streamLegacy(r io.Reader, fn func(*ParsedPacket) error) error {
+	var hdr [24]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return fmt.Errorf("read PCAP global header: %w", err)
 	}
 
-	magic := binary.LittleEndian.Uint32(data[0:4])
+	magic := binary.LittleEndian.Uint32(hdr[0:4])
 	var byteOrder binary.ByteOrder
+	nanos := false
 	switch magic {
-	case PcapMagicLE, PcapMagicNSLE:
+	case PcapMagicLE:
 		byteOrder = binary.LittleEndian
+	case PcapMagicNSLE:
+		byteOrder = binary.LittleEndian
+		nanos = true
 	case PcapMagicBE:
 		byteOrder = binary.BigEndian
 	default:
-		return nil, fmt.Errorf("Invalid PCAP magic: 0x%08x", magic)
+		return fmt.Errorf("Invalid PCAP magic: 0x%08x", magic)
 	}
-
-	verMajor := byteOrder.Uint16(data[4:6])
-	verMinor := byteOrder.Uint16(data[6:8])
-	thisZone := int32(byteOrder.Uint32(data[8:12]))
-	sigFigs := byteOrder.Uint32(data[12:16])
-	snapLen := byteOrder.Uint32(data[16:20])
-	network := byteOrder.Uint32(data[20:24])
 
 	pc.GlobalHeader = &PcapGlobalHeader{
-		Magic: magic, VersionMajor: verMajor, VersionMinor: verMinor,
-		ThisZone: thisZone, SigFigs: sigFigs, SnapLen: snapLen, Network: network,
+		Magic:        magic,
+		VersionMajor: byteOrder.Uint16(hdr[4:6]),
+		VersionMinor: byteOrder.Uint16(hdr[6:8]),
+		ThisZone:     int32(byteOrder.Uint32(hdr[8:12])),
+		SigFigs:      byteOrder.Uint32(hdr[12:16]),
+		SnapLen:      byteOrder.Uint32(hdr[16:20]),
+		Network:      byteOrder.Uint32(hdr[20:24]),
 	}
 
-	pc.Packets = nil
-	offset := 24
-
-	for offset+16 <= len(data) {
-		tsSec := byteOrder.Uint32(data[offset : offset+4])
-		tsUsec := byteOrder.Uint32(data[offset+4 : offset+8])
-		inclLen := int(byteOrder.Uint32(data[offset+8 : offset+12]))
-		_ = byteOrder.Uint32(data[offset+12 : offset+16]) // origLen
-		offset += 16
-
-		if offset+inclLen > len(data) {
-			break
+	var rec [16]byte
+	for {
+		_, err := io.ReadFull(r, rec[:])
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil // clean end (or truncated trailing record)
+		}
+		if err != nil {
+			return fmt.Errorf("read PCAP record header: %w", err)
+		}
+		tsSec := byteOrder.Uint32(rec[0:4])
+		tsFrac := byteOrder.Uint32(rec[4:8])
+		inclLen := int(byteOrder.Uint32(rec[8:12]))
+		if inclLen < 0 {
+			return fmt.Errorf("invalid record length: %d", inclLen)
 		}
 
 		pktData := make([]byte, inclLen)
-		copy(pktData, data[offset:offset+inclLen])
-		offset += inclLen
+		if _, err := io.ReadFull(r, pktData); err != nil {
+			return nil // truncated final packet; stop cleanly
+		}
 
-		timestamp := float64(tsSec) + float64(tsUsec)/1_000_000.0
-		packet := pc.parsePacket(pktData, timestamp)
-		pc.Packets = append(pc.Packets, packet)
+		var frac float64
+		if nanos {
+			frac = float64(tsFrac) / 1_000_000_000.0
+		} else {
+			frac = float64(tsFrac) / 1_000_000.0
+		}
+		packet := pc.parsePacket(pktData, float64(tsSec)+frac)
+		if err := fn(packet); err != nil {
+			return err
+		}
 	}
+}
 
-	return pc.Packets, nil
+func (pc *PacketCapture) streamPcapng(r io.Reader, fn func(*ParsedPacket) error) error {
+	ngr, err := pcapgo.NewNgReader(r, pcapgo.DefaultNgReaderOptions)
+	if err != nil {
+		return fmt.Errorf("open pcapng: %w", err)
+	}
+	pc.GlobalHeader = &PcapGlobalHeader{Magic: PcapngMagic}
+	for {
+		data, ci, err := ngr.ReadPacketData()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read pcapng packet: %w", err)
+		}
+		ts := float64(ci.Timestamp.UnixNano()) / 1_000_000_000.0
+		packet := pc.parsePacket(data, ts)
+		if err := fn(packet); err != nil {
+			return err
+		}
+	}
 }
 
 func (pc *PacketCapture) parsePacket(data []byte, timestamp float64) *ParsedPacket {
@@ -329,62 +500,67 @@ func (pc *PacketCapture) parsePacket(data []byte, timestamp float64) *ParsedPack
 	}
 	packet.Ethernet = eth
 
-	if eth.Ethertype != EthertypeIPv4 {
-		return packet
-	}
-
+	// Locate the start of the L4 header by parsing the network layer.
 	ipStart := EthHeaderLen
-	if len(data) < ipStart+20 {
+	var l4Start int
+
+	switch eth.Ethertype {
+	case EthertypeIPv4:
+		if len(data) < ipStart+20 {
+			return packet
+		}
+		ip, err := ParseIPHeader(data[ipStart:])
+		if err != nil {
+			return packet
+		}
+		packet.IP = ip
+		l4Start = ipStart + ip.HeaderLengthBytes()
+	case EthertypeIPv6:
+		ip, hdrLen, err := ParseIPv6Header(data[ipStart:])
+		if err != nil {
+			return packet
+		}
+		packet.IP = ip
+		l4Start = ipStart + hdrLen
+	default:
 		return packet
 	}
 
-	ip, err := ParseIPHeader(data[ipStart:])
-	if err != nil {
-		return packet
-	}
-	packet.IP = ip
-
-	if ip.Protocol != ProtoTCP {
-		return packet
-	}
-
-	tcpStart := ipStart + ip.HeaderLengthBytes()
-	if len(data) < tcpStart+20 {
-		return packet
-	}
-
-	tcp, err := ParseTCPHeader(data[tcpStart:])
-	if err != nil {
-		return packet
-	}
-	packet.TCP = tcp
-
-	payloadStart := tcpStart + tcp.HeaderLengthBytes()
-	if payloadStart < len(data) {
-		packet.Payload = data[payloadStart:]
+	switch packet.IP.Protocol {
+	case ProtoTCP:
+		if len(data) < l4Start+20 {
+			return packet
+		}
+		tcp, err := ParseTCPHeader(data[l4Start:])
+		if err != nil {
+			return packet
+		}
+		packet.TCP = tcp
+		payloadStart := l4Start + tcp.HeaderLengthBytes()
+		if payloadStart < len(data) {
+			packet.Payload = data[payloadStart:]
+		}
+	case ProtoUDP:
+		if len(data) < l4Start+8 {
+			return packet
+		}
+		udp, err := ParseUDPHeader(data[l4Start:])
+		if err != nil {
+			return packet
+		}
+		packet.UDP = udp
+		payloadStart := l4Start + 8
+		if payloadStart < len(data) {
+			packet.Payload = data[payloadStart:]
+		}
 	}
 
 	return packet
 }
 
-// StartLiveCapture starts a live capture on the specified interface.
-// It uses raw sockets (pcapgo.NewEthernetHandle) and calls back for each packet.
-func (pc *PacketCapture) StartLiveCapture(iface string, callback func(*ParsedPacket)) error {
-	handle, err := pcapgo.NewEthernetHandle(iface)
-	if err != nil {
-		return fmt.Errorf("open interface %s: %w", iface, err)
-	}
-	defer handle.Close()
-
-	packetSource := gopacket.NewPacketSource(handle, layers.LayerTypeEthernet)
-	for packet := range packetSource.Packets() {
-		// Convert gopacket.Packet to ParsedPacket
-		ts := float64(packet.Metadata().Timestamp.UnixNano()) / 1_000_000_000.0
-		parsed := pc.parsePacket(packet.Data(), ts)
-		callback(parsed)
-	}
-	return nil
-}
+// StartLiveCapture is implemented per-platform: a raw AF_PACKET socket on Linux
+// (capture_live_linux.go) and an unsupported-platform stub elsewhere
+// (capture_live_other.go).
 
 // PacketSummary returns a structured summary map for a parsed packet.
 func (pc *PacketCapture) PacketSummary(packet *ParsedPacket) map[string]interface{} {
@@ -404,6 +580,7 @@ func (pc *PacketCapture) PacketSummary(packet *ParsedPacket) map[string]interfac
 		summary["dst_ip"] = packet.IP.DstIP
 		summary["protocol"] = packet.IP.ProtocolName()
 		summary["ttl"] = packet.IP.TTL
+		summary["ip_version"] = packet.IP.Version
 	}
 
 	if packet.TCP != nil {
@@ -412,6 +589,12 @@ func (pc *PacketCapture) PacketSummary(packet *ParsedPacket) map[string]interfac
 		summary["tcp_flags"] = packet.TCP.FlagNames()
 		summary["seq"] = packet.TCP.SeqNum
 		summary["ack"] = packet.TCP.AckNum
+	}
+
+	if packet.UDP != nil {
+		summary["src_port"] = packet.UDP.SrcPort
+		summary["dst_port"] = packet.UDP.DstPort
+		summary["udp_length"] = packet.UDP.Length
 	}
 
 	if len(packet.Payload) > 0 {

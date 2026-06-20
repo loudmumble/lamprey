@@ -8,10 +8,12 @@ Real-time network traffic analysis and Intrusion Detection System (IDS). Lamprey
 
 ## Features
 
-- **Live Interface Sniffing** -- Bind to any network interface for real-time traffic monitoring (no libpcap required).
+- **Live Interface Sniffing** -- Bind to any network interface for real-time traffic monitoring (no libpcap required). Linux-only (raw AF_PACKET socket); file analysis works on all platforms.
 - **IDS Signature Scanner** -- High-performance multi-pattern matching engine for detecting exploit payloads (e.g., Log4Shell).
 - **Premium Wails GUI** -- Glassmorphism dashboard with real-time packet visualization and security alerts.
-- **PCAP analysis** -- load and parse `.pcap` files with a pure-Go parser.
+- **PCAP & PCAPNG analysis** -- load and parse both classic `.pcap` (little/big-endian, microsecond and nanosecond) and `.pcapng` files with a pure-Go parser. Streaming loader keeps memory bounded on large captures.
+- **IPv4, IPv6, TCP & UDP** -- full layer 2-4 parsing including IPv6 extension-header chains and UDP payloads.
+- **TCP stream reassembly** -- `analyze --reassemble` reconstructs ordered streams so credentials/signatures split across packets are caught.
 - **Protocol dissection** -- identifies 10+ protocols by port and payload signatures.
 - **Credential detection** -- scans cleartext payloads for passwords, API keys, and private key headers.
 - **Anomaly detection** -- statistical baseline tracking per flow; flags volume spikes and port scans.
@@ -279,16 +281,20 @@ cmd/lamprey/cmd/
   stream.go        -- stream subcommand: WebSocket streaming server
   serve.go         -- serve subcommand: MCP server (stdio JSON-RPC)
 
-internal/
+pkg/
   config/          -- LampreyConfig struct, OutputFormat enum
   capture/         -- PCAP parser, Ethernet/IP/TCP header structs
   dissector/       -- Protocol identification by port map and payload signatures
   detector/        -- Credential and sensitive data detection via regex patterns
   anomaly/         -- Statistical anomaly detection with per-flow baselines
   target/          -- Host profiling: services, OS hints, peer tracking
+  reassembly/      -- TCP stream reassembly (ordered, deduplicated byte streams)
+  scanner/         -- IDS signature matching engine (used by the live GUI)
   reporter/        -- Report assembly and rendering (JSON, Markdown, CSV, YAML)
   stream/          -- WebSocket streaming server (gorilla/websocket)
   mcp/             -- MCP tool definitions and execution logic
+
+gui/               -- Wails desktop GUI (live interface sniffing dashboard)
 ```
 
 ### Module responsibilities
@@ -407,14 +413,14 @@ make test
 go test ./... -v -count=1
 ```
 
-171 tests cover all modules: config, capture (PCAP parsing, header parsing), protocol dissection, credential detection, anomaly detection, host profiling, report generation, WebSocket server, MCP tools, and CLI commands.
+186 tests cover all modules: config, capture (PCAP/PCAPNG parsing, IPv4/IPv6/TCP/UDP header parsing, streaming loader), TCP stream reassembly, protocol dissection, credential detection, anomaly detection, host profiling, report generation, WebSocket server, MCP tools, and CLI commands.
 
 ```bash
 # Short output
 make test-short
 
 # Run a specific package
-go test ./internal/detector/ -v
+go test ./pkg/detector/ -v
 ```
 
 ---

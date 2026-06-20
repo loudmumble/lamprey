@@ -165,10 +165,11 @@ func (pd *ProtocolDissector) ResetStats() {
 }
 
 func (pd *ProtocolDissector) checkPort(packet *capture.ParsedPacket) *DissectionResult {
-	if packet.TCP == nil {
+	srcPort, dstPort, ok := packet.L4Ports()
+	if !ok {
 		return nil
 	}
-	for _, port := range []int{packet.TCP.DstPort, packet.TCP.SrcPort} {
+	for _, port := range []int{dstPort, srcPort} {
 		if proto, ok := PortMap[port]; ok {
 			return &DissectionResult{
 				Protocol:   proto,

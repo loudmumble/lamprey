@@ -1,37 +1,47 @@
-.PHONY: build build-local build-linux build-darwin build-windows test clean
+.PHONY: build build-local build-linux build-darwin build-win build-android build-all test test-short bench clean
 
 BINARY_NAME := lamprey
 BUILD_DIR   := build
-VERSION     := 0.3.0-beta.1
-LDFLAGS     := -ldflags "-s -w -X github.com/loudmumble/lamprey/cmd/lamprey/cmd.version=$(VERSION)"
+GO          := $(shell which go)
+VERSION     := $(shell cat VERSION 2>/dev/null || echo "0.3.0-beta.1")
+LDFLAGS     := -s -w -X github.com/loudmumble/lamprey/cmd/lamprey/cmd.version=$(VERSION)
 
-build-local: ## Build for current platform
+# build cross-compiles for all platforms (no local binary). Use build-local for the host.
+build: build-all
+
+build-local:
 	@mkdir -p $(BUILD_DIR)
-	CGO_ENABLED=0 go build $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME) .
+	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME) .
 	@echo "Built: $(BUILD_DIR)/$(BINARY_NAME)"
 
-build-linux: ## Cross-compile for Linux amd64
+build-linux:
 	@mkdir -p $(BUILD_DIR)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 .
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 .
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-arm64 .
 
-build-darwin: ## Cross-compile for macOS amd64
+build-darwin:
 	@mkdir -p $(BUILD_DIR)
-	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-amd64 .
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 $(GO) build -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-amd64 .
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-arm64 .
 
-build-windows: ## Cross-compile for Windows amd64
+build-win:
 	@mkdir -p $(BUILD_DIR)
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-windows-amd64.exe .
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-win-amd64.exe .
 
-build: build-linux build-darwin build-windows ## Build for all platforms
+build-android:
+	@mkdir -p $(BUILD_DIR)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-android-arm64 .
 
-test: ## Run all tests
-	go test ./... -v -count=1
+build-all: build-linux build-darwin build-win build-android
 
-test-short: ## Run tests without verbose
-	go test ./... -count=1
+test:
+	$(GO) test ./... -count=1
 
-clean: ## Clean build artifacts
+test-short:
+	$(GO) test ./... -short -count=1
+
+bench:
+	$(GO) test ./... -bench=. -benchmem -run=^$$
+
+clean:
 	rm -rf $(BUILD_DIR)
-
-help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'

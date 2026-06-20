@@ -9,6 +9,7 @@ import (
 	"github.com/loudmumble/lamprey/pkg/config"
 	"github.com/loudmumble/lamprey/pkg/detector"
 	"github.com/loudmumble/lamprey/pkg/dissector"
+	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/reporter"
 	"github.com/loudmumble/lamprey/pkg/target"
 	"github.com/spf13/cobra"
@@ -18,6 +19,7 @@ var (
 	analyzeFormat      string
 	analyzeCredentials bool
 	analyzeAnomalies   bool
+	analyzeReassemble  bool
 )
 
 var analyzeCmd = &cobra.Command{
@@ -49,13 +51,33 @@ var analyzeCmd = &cobra.Command{
 			dissections[i] = d.Summary()
 		}
 
-		// Credential detection
+		// Credential detection. With --reassemble, TCP streams are reconstructed
+		// first so credentials split across segment boundaries are caught; UDP is
+		// still scanned per-packet.
 		var credItems []reporter.SummaryItem
 		if analyzeCredentials {
 			det := detector.NewCredentialDetector(true)
-			findings := det.ScanMany(packets)
-			for _, f := range findings {
-				credItems = append(credItems, f)
+			if analyzeReassemble {
+				re := reassembly.New()
+				re.AddMany(packets)
+				for _, s := range re.Streams() {
+					for _, f := range det.ScanPayload(s.Data) {
+						f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+						f.SrcPort, f.DstPort = s.SrcPort, s.DstPort
+						credItems = append(credItems, f)
+					}
+				}
+				for _, p := range packets {
+					if p.UDP != nil {
+						for _, f := range det.ScanPacket(p) {
+							credItems = append(credItems, f)
+						}
+					}
+				}
+			} else {
+				for _, f := range det.ScanMany(packets) {
+					credItems = append(credItems, f)
+				}
 			}
 		}
 
@@ -103,5 +125,6 @@ func init() {
 	analyzeCmd.Flags().StringVar(&analyzeFormat, "format", "json", "Output format (json, table, csv, yaml)")
 	analyzeCmd.Flags().BoolVar(&analyzeCredentials, "credentials", true, "Scan for credentials")
 	analyzeCmd.Flags().BoolVar(&analyzeAnomalies, "anomalies", true, "Detect anomalies")
+	analyzeCmd.Flags().BoolVar(&analyzeReassemble, "reassemble", false, "Reassemble TCP streams before credential scanning (catches secrets split across packets)")
 	rootCmd.AddCommand(analyzeCmd)
 }

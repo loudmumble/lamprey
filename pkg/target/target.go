@@ -194,6 +194,9 @@ func (t *TargetIdentifier) Process(packet *capture.ParsedPacket) []*HostProfile 
 	if packet.TCP != nil {
 		src.AddService(packet.TCP.SrcPort, "tcp", "", packet.Timestamp)
 	}
+	if packet.UDP != nil {
+		src.AddService(packet.UDP.SrcPort, "udp", "", packet.Timestamp)
+	}
 	updated = append(updated, src)
 
 	// Process destination host
@@ -205,6 +208,9 @@ func (t *TargetIdentifier) Process(packet *capture.ParsedPacket) []*HostProfile 
 	}
 	if packet.TCP != nil {
 		dst.AddService(packet.TCP.DstPort, "tcp", "", packet.Timestamp)
+	}
+	if packet.UDP != nil {
+		dst.AddService(packet.UDP.DstPort, "udp", "", packet.Timestamp)
 	}
 	updated = append(updated, dst)
 

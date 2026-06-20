@@ -236,7 +236,7 @@ func TestNoFlowKeyWithoutIP(t *testing.T) {
 func TestFlowKeyFormat(t *testing.T) {
 	pkt := makePacket("1.2.3.4", "5.6.7.8", 111, 222, 1000.0, nil)
 	fk := FlowKey(pkt)
-	expected := "1.2.3.4:111->5.6.7.8:222"
+	expected := "tcp/1.2.3.4:111->5.6.7.8:222"
 	if fk != expected {
 		t.Errorf("expected %q, got %q", expected, fk)
 	}
