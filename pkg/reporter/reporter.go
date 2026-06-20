@@ -106,6 +106,9 @@ type BuildReportOpts struct {
 	DNSThreats  []SummaryItem
 	TLSInfo     []SummaryItem
 	Signatures  []SummaryItem
+	Flows       []SummaryItem
+	IOCMatches  []SummaryItem
+	Enrichment  []SummaryItem
 	PacketCount int
 	Duration    float64
 }
@@ -171,6 +174,33 @@ func (r *TrafficReporter) BuildReport(opts BuildReportOpts) *TrafficReport {
 			section.Add(s.Summary())
 		}
 		section.Summary = fmt.Sprintf("%d IDS signature match(es)", len(opts.Signatures))
+		report.AddSection(section)
+	}
+
+	if len(opts.IOCMatches) > 0 {
+		section := NewReportSection("IOC Matches")
+		for _, m := range opts.IOCMatches {
+			section.Add(m.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d indicator-of-compromise match(es)", len(opts.IOCMatches))
+		report.AddSection(section)
+	}
+
+	if len(opts.Flows) > 0 {
+		section := NewReportSection("Flows")
+		for _, f := range opts.Flows {
+			section.Add(f.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d bidirectional flow(s)", len(opts.Flows))
+		report.AddSection(section)
+	}
+
+	if len(opts.Enrichment) > 0 {
+		section := NewReportSection("Host Enrichment")
+		for _, e := range opts.Enrichment {
+			section.Add(e.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d host(s) enriched (vendor/geo/OS)", len(opts.Enrichment))
 		report.AddSection(section)
 	}
 

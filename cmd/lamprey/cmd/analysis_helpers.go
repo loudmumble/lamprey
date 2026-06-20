@@ -5,6 +5,11 @@ import (
 
 	"github.com/loudmumble/lamprey/pkg/capture"
 	"github.com/loudmumble/lamprey/pkg/dns"
+	"github.com/loudmumble/lamprey/pkg/fingerprint"
+	"github.com/loudmumble/lamprey/pkg/flow"
+	"github.com/loudmumble/lamprey/pkg/geoip"
+	"github.com/loudmumble/lamprey/pkg/ioc"
+	"github.com/loudmumble/lamprey/pkg/oui"
 	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/reporter"
 	"github.com/loudmumble/lamprey/pkg/scanner"
@@ -157,6 +162,127 @@ func collectIDS(sc *scanner.Scanner, packets []*capture.ParsedPacket, streams []
 			ff := f
 			items = append(items, &ff)
 		}
+	}
+	return items
+}
+
+// collectFlows builds bidirectional conversation records.
+func collectFlows(packets []*capture.ParsedPacket) []reporter.SummaryItem {
+	tr := flow.NewTracker()
+	tr.AddMany(packets)
+	var items []reporter.SummaryItem
+	for _, f := range tr.Flows() {
+		items = append(items, f)
+	}
+	return items
+}
+
+// collectIOC matches host IPs and DNS query names against an IOC database.
+func collectIOC(db *ioc.DB, packets []*capture.ParsedPacket) []reporter.SummaryItem {
+	var items []reporter.SummaryItem
+	seen := map[string]bool{}
+	add := func(m ioc.Match) {
+		key := string(m.Type) + "|" + m.Indicator
+		if !seen[key] {
+			seen[key] = true
+			items = append(items, m)
+		}
+	}
+	for _, p := range packets {
+		if p.IP != nil {
+			if m, ok := db.MatchIP(p.IP.SrcIP); ok {
+				add(m)
+			}
+			if m, ok := db.MatchIP(p.IP.DstIP); ok {
+				add(m)
+			}
+		}
+		// DNS query names
+		src, dst, ok := p.L4Ports()
+		if ok && (src == 53 || dst == 53) && len(p.Payload) > 0 {
+			payload := p.Payload
+			if p.TCP != nil && len(payload) > 2 {
+				payload = payload[2:]
+			}
+			if msg, err := dns.Parse(payload); err == nil {
+				for _, q := range msg.Questions {
+					if m, ok := db.MatchDomain(q.Name); ok {
+						add(m)
+					}
+				}
+			}
+		}
+	}
+	return items
+}
+
+// hostEnrichment is a reportable per-host enrichment row.
+type hostEnrichment struct {
+	IP          string
+	MAC         string
+	Vendor      string
+	Country     string
+	ASN         string
+	OS          string
+	OSConfidence float64
+}
+
+func (h hostEnrichment) Summary() map[string]interface{} {
+	return map[string]interface{}{
+		"ip":      h.IP,
+		"mac":     h.MAC,
+		"vendor":  h.Vendor,
+		"country": h.Country,
+		"asn":     h.ASN,
+		"os":      h.OS,
+	}
+}
+
+// collectEnrichment derives per-host vendor (OUI), geolocation (if a DB is
+// loaded), and passive OS fingerprint (from the first SYN seen).
+func collectEnrichment(packets []*capture.ParsedPacket, geo *geoip.DB) []reporter.SummaryItem {
+	type acc struct {
+		mac string
+		fp  *fingerprint.Result
+	}
+	hosts := map[string]*acc{}
+	order := []string{}
+	for _, p := range packets {
+		if p.IP == nil {
+			continue
+		}
+		a := hosts[p.IP.SrcIP]
+		if a == nil {
+			a = &acc{}
+			hosts[p.IP.SrcIP] = a
+			order = append(order, p.IP.SrcIP)
+		}
+		if a.mac == "" && p.Ethernet != nil {
+			a.mac = p.Ethernet.SrcMAC
+		}
+		if a.fp == nil && p.TCP != nil {
+			a.fp = fingerprint.FromSYN(p.TCP, p.IP.TTL)
+		}
+	}
+
+	var items []reporter.SummaryItem
+	for _, ip := range order {
+		a := hosts[ip]
+		e := hostEnrichment{IP: ip, MAC: a.mac}
+		if a.mac != "" {
+			e.Vendor = oui.Describe(a.mac)
+		}
+		if a.fp != nil {
+			e.OS = a.fp.OS
+			e.OSConfidence = a.fp.Confidence
+		}
+		if geo != nil && geo.Count() > 0 {
+			if loc, ok := geo.Lookup(ip); ok {
+				e.Country = loc.Country
+				e.ASN = loc.ASN
+			}
+		}
+		items = append(items, e)
 	}
 	return items
 }

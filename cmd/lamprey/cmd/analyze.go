@@ -10,6 +10,8 @@ import (
 	"github.com/loudmumble/lamprey/pkg/config"
 	"github.com/loudmumble/lamprey/pkg/detector"
 	"github.com/loudmumble/lamprey/pkg/dissector"
+	"github.com/loudmumble/lamprey/pkg/geoip"
+	"github.com/loudmumble/lamprey/pkg/ioc"
 	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/reporter"
 	"github.com/loudmumble/lamprey/pkg/scanner"
@@ -25,7 +27,10 @@ var (
 	analyzeDNS         bool
 	analyzeTLS         bool
 	analyzeIDS         bool
+	analyzeFlows       bool
 	analyzeRulesFile   string
+	analyzeIOCFile     string
+	analyzeGeoIPFile   string
 )
 
 var analyzeCmd = &cobra.Command{
@@ -131,6 +136,38 @@ var analyzeCmd = &cobra.Command{
 			idsItems = collectIDS(sc, packets, streams)
 		}
 
+		// Flow / conversation accounting
+		var flowItems []reporter.SummaryItem
+		if analyzeFlows {
+			flowItems = collectFlows(packets)
+		}
+
+		// IOC matching (optional local feed)
+		var iocItems []reporter.SummaryItem
+		if analyzeIOCFile != "" {
+			iocData, err := os.ReadFile(analyzeIOCFile)
+			if err != nil {
+				return fmt.Errorf("read IOC file: %w", err)
+			}
+			db := ioc.New()
+			db.Load(iocData)
+			iocItems = collectIOC(db, packets)
+		}
+
+		// Host enrichment: OUI vendor, GeoIP (optional), passive OS fingerprint
+		var geoDB *geoip.DB
+		if analyzeGeoIPFile != "" {
+			geoData, err := os.ReadFile(analyzeGeoIPFile)
+			if err != nil {
+				return fmt.Errorf("read GeoIP file: %w", err)
+			}
+			geoDB = geoip.New()
+			if _, err := geoDB.LoadCSV(geoData); err != nil {
+				return err
+			}
+		}
+		enrichItems := collectEnrichment(packets, geoDB)
+
 		// Target identification
 		ti := target.NewTargetIdentifier()
 		ti.ProcessMany(packets)
@@ -155,6 +192,9 @@ var analyzeCmd = &cobra.Command{
 			DNSThreats:  dnsItems,
 			TLSInfo:     tlsItems,
 			Signatures:  idsItems,
+			Flows:       flowItems,
+			IOCMatches:  iocItems,
+			Enrichment:  enrichItems,
 			Hosts:       hostItems,
 			PacketCount: len(packets),
 			Duration:    duration,
@@ -186,5 +226,8 @@ func init() {
 	analyzeCmd.Flags().BoolVar(&analyzeTLS, "tls", true, "Fingerprint TLS handshakes (SNI, JA3, JA4)")
 	analyzeCmd.Flags().BoolVar(&analyzeIDS, "ids", true, "Scan payloads with the IDS signature engine")
 	analyzeCmd.Flags().StringVar(&analyzeRulesFile, "rules", "", "Additional IDS rules file (.yaml/.json/.rules)")
+	analyzeCmd.Flags().BoolVar(&analyzeFlows, "flows", true, "Build bidirectional flow/conversation records")
+	analyzeCmd.Flags().StringVar(&analyzeIOCFile, "ioc", "", "Local IOC feed file (IPs/domains/hashes) to match")
+	analyzeCmd.Flags().StringVar(&analyzeGeoIPFile, "geoip", "", "GeoIP CSV (CIDR,country[,asn]) for host enrichment")
 	rootCmd.AddCommand(analyzeCmd)
 }

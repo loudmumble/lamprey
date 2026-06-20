@@ -110,17 +110,20 @@ func (h *IPHeader) ProtocolName() string {
 	return fmt.Sprintf("proto(%d)", h.Protocol)
 }
 
-// TCPHeader represents a parsed TCP header.
+// TCPHeader represents a parsed TCP header, including selected options.
 type TCPHeader struct {
-	SrcPort    int
-	DstPort    int
-	SeqNum     uint32
-	AckNum     uint32
-	DataOffset int
-	Flags      int
-	WindowSize int
-	Checksum   int
-	UrgentPtr  int
+	SrcPort       int
+	DstPort       int
+	SeqNum        uint32
+	AckNum        uint32
+	DataOffset    int
+	Flags         int
+	WindowSize    int
+	Checksum      int
+	UrgentPtr     int
+	MSS           int  // from MSS option (0 if absent)
+	WindowScale   int  // from window-scale option (-1 if absent)
+	SACKPermitted bool // SACK-permitted option present
 }
 
 // HeaderLengthBytes returns the TCP header length in bytes.
@@ -344,11 +347,48 @@ func ParseTCPHeader(data []byte) (*TCPHeader, error) {
 	windowSize := int(binary.BigEndian.Uint16(data[14:16]))
 	checksum := int(binary.BigEndian.Uint16(data[16:18]))
 	urgentPtr := int(binary.BigEndian.Uint16(data[18:20]))
-	return &TCPHeader{
+	h := &TCPHeader{
 		SrcPort: srcPort, DstPort: dstPort, SeqNum: seqNum, AckNum: ackNum,
 		DataOffset: dataOffset, Flags: flags, WindowSize: windowSize,
-		Checksum: checksum, UrgentPtr: urgentPtr,
-	}, nil
+		Checksum: checksum, UrgentPtr: urgentPtr, WindowScale: -1,
+	}
+
+	// Parse TCP options if present and available.
+	hlen := dataOffset * 4
+	if hlen > 20 && len(data) >= hlen {
+		opts := data[20:hlen]
+		for i := 0; i < len(opts); {
+			kind := opts[i]
+			if kind == 0 { // End of options
+				break
+			}
+			if kind == 1 { // NOP
+				i++
+				continue
+			}
+			if i+1 >= len(opts) {
+				break
+			}
+			olen := int(opts[i+1])
+			if olen < 2 || i+olen > len(opts) {
+				break
+			}
+			switch kind {
+			case 2: // MSS
+				if olen == 4 {
+					h.MSS = int(binary.BigEndian.Uint16(opts[i+2 : i+4]))
+				}
+			case 3: // Window scale
+				if olen == 3 {
+					h.WindowScale = int(opts[i+2])
+				}
+			case 4: // SACK permitted
+				h.SACKPermitted = true
+			}
+			i += olen
+		}
+	}
+	return h, nil
 }
 
 // PacketCapture manages packet capture from PCAP files.
