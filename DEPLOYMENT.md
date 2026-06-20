@@ -27,7 +27,7 @@ Description=Lamprey Network IDS
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/lamprey stream --interface eth0 --port 8420
+ExecStart=/usr/local/bin/lamprey stream --iface eth0 --host 0.0.0.0 --port 8420
 Restart=always
 User=root
 # Lamprey needs root or CAP_NET_RAW for live sniffing

@@ -127,9 +127,25 @@ lamprey analyze [OPTIONS] PCAP_FILE
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--format string` | `json` | Output format: `json`, `table`, `csv`, `yaml` |
+| `--format string` | `json` | Output format: `json`, `table`, `csv`, `yaml`, `sarif`, `html` |
 | `--credentials` | `true` | Scan payloads for credential leaks |
 | `--anomalies` | `true` | Run statistical anomaly detection |
+| `--reassemble` | `false` | Reassemble TCP streams before credential scanning (catches secrets split across packets) |
+| `--dns` | `true` | Detect DNS tunneling / DGA domains |
+| `--tls` | `true` | Fingerprint TLS handshakes (SNI, JA3, JA4) |
+| `--ids` | `true` | Scan payloads with the IDS signature engine |
+| `--rules string` | – | Additional IDS rules file (`.yaml`/`.json`/`.rules`) |
+| `--flows` | `true` | Build bidirectional flow/conversation records |
+| `--ioc string` | – | Local IOC feed (IPs/domains/hashes) to match |
+| `--geoip string` | – | GeoIP CSV (`CIDR,country[,asn]`) for host enrichment |
+| `--workers int` | `1` | Concurrent dissection workers (`>1` enables the parallel pipeline) |
+| `--alert-file string` | – | Append findings as alerts to a file |
+| `--alert-format string` | `jsonl` | Alert format: `jsonl`, `cef`, `leef`, `syslog` |
+| `--alert-webhook string` | – | POST findings as JSON to this webhook URL |
+| `--carve string` | – | Extract HTTP artifacts into this directory (opt-in) |
+| `--save string` | – | Append a session record to a JSONL store |
+
+> Status/diagnostic lines are written to **stderr**, so `stdout` stays clean for piping `json`/`sarif`/`csv` output.
 
 **Examples:**
 
@@ -137,14 +153,23 @@ lamprey analyze [OPTIONS] PCAP_FILE
 # Full analysis, JSON output
 lamprey analyze capture.pcap
 
-# Markdown table output, skip anomaly detection
-lamprey analyze capture.pcap --format table --anomalies=false
+# Markdown table; reassemble TCP streams for split credentials
+lamprey analyze capture.pcap --format table --reassemble
 
-# CSV output, credentials only
-lamprey analyze capture.pcap --format csv --anomalies=false
+# SARIF for CI ingestion (clean stdout)
+lamprey analyze capture.pcap --format sarif > findings.sarif
 
-# YAML output
-lamprey analyze capture.pcap --format yaml
+# Self-contained HTML report
+lamprey analyze capture.pcap --format html > report.html
+
+# Add custom IDS rules, enrich with GeoIP + IOC feed
+lamprey analyze capture.pcap --rules rules.yaml --geoip geo.csv --ioc iocs.txt
+
+# Emit CEF alerts to a SIEM file and carve HTTP artifacts
+lamprey analyze capture.pcap --alert-file alerts.cef --alert-format cef --carve ./artifacts
+
+# Parallel dissection on a large capture
+lamprey analyze big.pcap --workers 8
 ```
 
 ---
@@ -182,8 +207,15 @@ lamprey detect capture.pcap --redact=false
 | `database_uri` | CRITICAL | `postgres://`, `mysql://`, `mongodb://` with credentials |
 | `api_key` | HIGH | `api_key=`, `apikey=` with 8+ char value |
 | `bearer_token` | HIGH | `Authorization: Bearer <token>` |
+| `jwt` | HIGH | `eyJ…` three-segment token (base64url header validated) |
+| `ntlm` | HIGH | `NTLMSSP\x00` negotiation marker |
+| `github_token` | CRITICAL | `ghp_`/`gho_`/… + 36 chars |
+| `slack_token` | CRITICAL | `xoxb-`/`xoxp-`/… |
+| `google_api_key` | HIGH | `AIza` + 35 chars |
+| `stripe_key` | CRITICAL | `sk_live_` + 24 chars |
+| `slack_webhook` | HIGH | `https://hooks.slack.com/services/…` |
 | `cookie_session` | MEDIUM | `session=`, `sid=`, `token=`, `auth=` in Cookie headers |
-| `generic_secret` | MEDIUM | `secret=`, `token=`, `access_token=` with 8+ char value |
+| `generic_secret` | MEDIUM | `secret=`, `token=`, `access_token=` with 8+ char value (entropy-gated) |
 
 ---
 
@@ -205,9 +237,55 @@ No additional options. OS hints are derived from IP TTL values:
 
 ---
 
+### `lamprey scan`
+
+Run the IDS signature engine over a PCAP. Uses built-in signatures plus any rules supplied with `--rules`. Scans reassembled TCP streams and UDP payloads.
+
+```
+lamprey scan [OPTIONS] PCAP_FILE
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--rules string` | – | IDS rules file (`.yaml`/`.json`/`.rules` — Suricata subset) |
+| `--no-default-rules` | `false` | Disable the built-in signatures |
+
+```bash
+lamprey scan capture.pcap
+lamprey scan capture.pcap --rules custom.rules
+```
+
+---
+
+### `lamprey sniff`
+
+Live-capture and analyze traffic on an interface via a pure-Go raw socket (no libpcap). **Linux only**; requires elevated privileges (`CAP_NET_RAW`). File analysis works on all platforms.
+
+```
+lamprey sniff [OPTIONS] [INTERFACE]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--list` | `false` | List available interfaces and exit |
+| `--filter string` | – | Capture filter, e.g. `"tcp and port 443"` |
+| `--write string` | – | Write captured packets to a PCAP file |
+| `--count int` | `0` | Stop after N matching packets (0 = unlimited) |
+| `--duration duration` | `0` | Stop after this duration, e.g. `30s` |
+| `--quiet` | `false` | Suppress per-packet output |
+
+```bash
+lamprey sniff --list
+sudo lamprey sniff eth0 --filter "tcp and port 80" --count 100 --write out.pcap
+```
+
+The filter language is a readable subset of tcpdump syntax: `tcp`, `udp`, `ip`, `ip6`, `port N`, `src/dst port N`, `host A`, `src/dst host A`, joined with `and`/`or` and negated with `not`.
+
+---
+
 ### `lamprey stream`
 
-Start the WebSocket streaming server. Clients connect to `/ws` and receive broadcast events as JSON.
+Start the WebSocket streaming server. Clients connect to `/ws` and receive analysis events as JSON. Feed it from a PCAP (`--pcap`) or a live interface (`--iface`).
 
 ```
 lamprey stream [OPTIONS]
@@ -217,15 +295,20 @@ lamprey stream [OPTIONS]
 |--------|---------|-------------|
 | `--host string` | `127.0.0.1` | Bind address for the WebSocket server |
 | `--port int` | `8765` | Bind port |
+| `--pcap string` | – | Replay a PCAP file as analysis events |
+| `--iface string` | – | Live-capture an interface and stream events (Linux) |
 
 **Examples:**
 
 ```bash
-# Default (localhost only)
+# Default (localhost only), no source — idle server
 lamprey stream
 
-# Listen on all interfaces
-lamprey stream --host 0.0.0.0 --port 9000
+# Replay a capture's events to connected clients
+lamprey stream --pcap capture.pcap
+
+# Live-stream from an interface on all addresses
+sudo lamprey stream --iface eth0 --host 0.0.0.0 --port 9000
 ```
 
 Stop with `Ctrl+C` or `SIGTERM`.
@@ -326,7 +409,20 @@ Pure-Go PCAP file parser. Reads the global header, iterates packet records, and 
 `StreamServer` runs a real WebSocket server using gorilla/websocket in a background goroutine. Supports client subscription filtering. `Broadcast()` is thread-safe and delivers messages to all connected WebSocket clients on the `/ws` endpoint.
 
 **`mcp/`**
-Exposes four MCP tools (`lamprey_analyze`, `lamprey_credentials`, `lamprey_hosts`, `lamprey_report`) with `CallTool()` dispatch. The stdio transport is implemented in `cmd/lamprey/cmd/serve.go` as a JSON-RPC 2.0 loop.
+Exposes eight MCP tools (`lamprey_analyze`, `lamprey_credentials`, `lamprey_hosts`, `lamprey_report`, `lamprey_dns`, `lamprey_tls`, `lamprey_scan`, `lamprey_flows`) with `CallTool()` dispatch. The stdio transport is implemented in `cmd/lamprey/cmd/serve.go` as a JSON-RPC 2.0 loop.
+
+**v2 packages**
+- **`reassembly/`** — reconstructs ordered, deduplicated, gap-flagged TCP streams so detectors see whole messages, not lone segments.
+- **`dns/`** — tolerant DNS parser (compression-pointer safe) with tunneling and DGA heuristics.
+- **`tls/`** — parses ClientHello/ServerHello for SNI/ALPN/versions/ciphers and computes JA3 and JA4 fingerprints (no decryption).
+- **`scanner/`** — multi-pattern IDS engine; adaptively uses `bytes.Index` for small rule sets and Aho-Corasick for large ones. Loads YAML/JSON rules and a Suricata subset.
+- **`filter/`** — pure-Go tcpdump-style capture-filter language.
+- **`flow/`** — bidirectional conversation accounting (bytes/packets/duration/flags).
+- **`oui/`**, **`fingerprint/`**, **`geoip/`**, **`ioc/`** — host enrichment: MAC vendor, p0f-style passive OS, optional CSV GeoIP/ASN, and local IOC matching.
+- **`alert/`** — CEF/LEEF/syslog/JSONL formatters with file and webhook sinks.
+- **`carve/`** — extracts HTTP artifacts from reassembled streams (opt-in, size-capped, path-sanitized).
+- **`store/`** — append-only JSON-Lines session persistence.
+- **`pipeline/`** — generic order-preserving worker-pool powering concurrent dissection.
 
 ---
 
@@ -371,7 +467,32 @@ The server reads JSON-RPC 2.0 requests from stdin and writes responses to stdout
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `pcap_file` | string | yes | | Path to PCAP file |
-| `format` | string | no | `json` | Output format: `json`, `table`, `csv`, `yaml` |
+| `format` | string | no | `json` | Output format: `json`, `table`, `csv`, `yaml`, `sarif`, `html` |
+
+**`lamprey_dns`** — DNS tunneling / DGA findings.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `pcap_file` | string | yes | Path to PCAP file |
+
+**`lamprey_tls`** — TLS handshake metadata (SNI, ALPN) and JA3/JA4 fingerprints.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `pcap_file` | string | yes | Path to PCAP file |
+
+**`lamprey_scan`** — IDS signature matches (built-in rules plus optional rules file).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `pcap_file` | string | yes | Path to PCAP file |
+| `rules_file` | string | no | Additional YAML rules file |
+
+**`lamprey_flows`** — bidirectional flow/conversation records.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `pcap_file` | string | yes | Path to PCAP file |
 
 ### Smithery configuration
 
@@ -418,7 +539,7 @@ make test
 go test ./... -v -count=1
 ```
 
-186 tests cover all modules: config, capture (PCAP/PCAPNG parsing, IPv4/IPv6/TCP/UDP header parsing, streaming loader), TCP stream reassembly, protocol dissection, credential detection, anomaly detection, host profiling, report generation, WebSocket server, MCP tools, and CLI commands.
+267 tests (plus a separate GUI module suite) cover all packages: config, capture (PCAP/PCAPNG parsing, IPv4/IPv6/TCP/UDP, streaming loader, writer), TCP reassembly, dissection, credential detection, DNS, TLS/JA3/JA4, the Aho-Corasick scanner, packet filter, flows, OUI, fingerprinting, GeoIP, IOC, alerts, carving, store, the concurrent pipeline, reporting, the WebSocket server, MCP tools, and CLI commands.
 
 ```bash
 # Short output
