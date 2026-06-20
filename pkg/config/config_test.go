@@ -126,10 +126,10 @@ func TestOutputFormatIsValid(t *testing.T) {
 
 func TestValidFormats(t *testing.T) {
 	formats := ValidFormats()
-	if len(formats) != 4 {
-		t.Errorf("expected 4 valid formats, got %d", len(formats))
+	if len(formats) != 6 {
+		t.Errorf("expected 6 valid formats, got %d", len(formats))
 	}
-	expected := map[string]bool{"json": true, "table": true, "csv": true, "yaml": true}
+	expected := map[string]bool{"json": true, "table": true, "csv": true, "yaml": true, "sarif": true, "html": true}
 	for _, f := range formats {
 		if !expected[f] {
 			t.Errorf("unexpected format: %s", f)

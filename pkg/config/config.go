@@ -2,8 +2,12 @@
 package config
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // OutputFormat represents supported output formats.
@@ -14,17 +18,22 @@ const (
 	FormatTable OutputFormat = "table"
 	FormatCSV   OutputFormat = "csv"
 	FormatYAML  OutputFormat = "yaml"
+	FormatSARIF OutputFormat = "sarif"
+	FormatHTML  OutputFormat = "html"
 )
 
 // ValidFormats returns all valid output format strings.
 func ValidFormats() []string {
-	return []string{string(FormatJSON), string(FormatTable), string(FormatCSV), string(FormatYAML)}
+	return []string{
+		string(FormatJSON), string(FormatTable), string(FormatCSV),
+		string(FormatYAML), string(FormatSARIF), string(FormatHTML),
+	}
 }
 
 // IsValid checks if the format string is a recognized output format.
 func (f OutputFormat) IsValid() bool {
 	switch f {
-	case FormatJSON, FormatTable, FormatCSV, FormatYAML:
+	case FormatJSON, FormatTable, FormatCSV, FormatYAML, FormatSARIF, FormatHTML:
 		return true
 	}
 	return false
@@ -56,6 +65,23 @@ func DefaultConfig() *LampreyConfig {
 		WSHost:           "127.0.0.1",
 		WSPort:           8765,
 	}
+}
+
+// LoadConfig reads a YAML config file, applying values over the defaults so
+// unspecified fields keep sensible values.
+func LoadConfig(path string) (*LampreyConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	cfg := DefaultConfig()
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if cfg.OutputFormat != "" && !cfg.OutputFormat.IsValid() {
+		return nil, fmt.Errorf("invalid output_format %q", cfg.OutputFormat)
+	}
+	return cfg, nil
 }
 
 // ToBPF returns the effective BPF filter string, trimmed of whitespace.

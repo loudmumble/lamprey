@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -227,6 +228,10 @@ func (r *TrafficReporter) Render(report *TrafficReport) string {
 		return r.renderCSV(report)
 	case config.FormatYAML:
 		return r.renderYAML(report)
+	case config.FormatSARIF:
+		return r.renderSARIF(report)
+	case config.FormatHTML:
+		return r.renderHTML(report)
 	default:
 		return r.renderJSON(report)
 	}
@@ -312,4 +317,130 @@ func (r *TrafficReporter) renderYAML(report *TrafficReport) string {
 		return fmt.Sprintf("error: %s", err.Error())
 	}
 	return string(data)
+}
+
+// severityToSARIFLevel maps section/finding severities to SARIF levels.
+func severityToSARIFLevel(sev string) string {
+	switch strings.ToLower(sev) {
+	case "critical", "high":
+		return "error"
+	case "medium":
+		return "warning"
+	default:
+		return "note"
+	}
+}
+
+// renderSARIF emits a SARIF 2.1.0 log. Each finding-bearing section row becomes
+// a result; this enables ingestion by code-scanning/CI tooling.
+func (r *TrafficReporter) renderSARIF(report *TrafficReport) string {
+	type sarifMessage struct {
+		Text string `json:"text"`
+	}
+	type sarifResult struct {
+		RuleID  string       `json:"ruleId"`
+		Level   string       `json:"level"`
+		Message sarifMessage `json:"message"`
+	}
+	var results []sarifResult
+	finding := map[string]bool{
+		"Credential Detections": true, "Anomalies": true, "DNS Threats": true,
+		"IDS Signature Matches": true, "IOC Matches": true,
+	}
+	for _, s := range report.Sections {
+		if !finding[s.Title] {
+			continue
+		}
+		for _, row := range s.Data {
+			sev, _ := row["severity"].(string)
+			results = append(results, sarifResult{
+				RuleID:  s.Title,
+				Level:   severityToSARIFLevel(sev),
+				Message: sarifMessage{Text: rowToText(s.Title, row)},
+			})
+		}
+	}
+	doc := map[string]interface{}{
+		"$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+		"version": "2.1.0",
+		"runs": []map[string]interface{}{{
+			"tool": map[string]interface{}{
+				"driver": map[string]interface{}{
+					"name":           "lamprey",
+					"informationUri": "https://gitlab.com/loudmumble/lamprey",
+					"rules":          []interface{}{},
+				},
+			},
+			"results": results,
+		}},
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Sprintf(`{"error": %q}`, err.Error())
+	}
+	return string(data)
+}
+
+func rowToText(title string, row map[string]interface{}) string {
+	parts := []string{title + ":"}
+	keys := make([]string, 0, len(row))
+	for k := range row {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%v", k, row[k]))
+	}
+	return strings.Join(parts, " ")
+}
+
+// renderHTML emits a self-contained HTML report.
+func (r *TrafficReporter) renderHTML(report *TrafficReport) string {
+	var b strings.Builder
+	esc := htmlEscape
+	b.WriteString("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">")
+	b.WriteString("<title>" + esc(report.Title) + "</title>")
+	b.WriteString("<style>body{font-family:system-ui,sans-serif;margin:2rem;background:#0b0e14;color:#d7dce5}")
+	b.WriteString("h1{color:#7aa2f7}h2{color:#9ece6a;border-bottom:1px solid #2a2f3a;padding-bottom:.2rem}")
+	b.WriteString("table{border-collapse:collapse;width:100%;margin:.5rem 0 1.5rem}")
+	b.WriteString("th,td{border:1px solid #2a2f3a;padding:.35rem .6rem;text-align:left;font-size:.9rem}")
+	b.WriteString("th{background:#161b24}.muted{color:#8b94a6}</style></head><body>")
+	b.WriteString("<h1>" + esc(report.Title) + "</h1>")
+	b.WriteString(fmt.Sprintf("<p class=muted>Generated %s &middot; %d packets &middot; %.2fs</p>",
+		esc(report.GeneratedAt), report.PacketCount, report.DurationSeconds))
+
+	for _, s := range report.Sections {
+		b.WriteString("<h2>" + esc(s.Title) + "</h2>")
+		if s.Summary != "" {
+			b.WriteString("<p class=muted>" + esc(s.Summary) + "</p>")
+		}
+		if len(s.Data) == 0 {
+			continue
+		}
+		headers := make([]string, 0, len(s.Data[0]))
+		for k := range s.Data[0] {
+			headers = append(headers, k)
+		}
+		sort.Strings(headers)
+		b.WriteString("<table><tr>")
+		for _, h := range headers {
+			b.WriteString("<th>" + esc(h) + "</th>")
+		}
+		b.WriteString("</tr>")
+		for _, row := range s.Data {
+			b.WriteString("<tr>")
+			for _, h := range headers {
+				b.WriteString("<td>" + esc(fmt.Sprintf("%v", row[h])) + "</td>")
+			}
+			b.WriteString("</tr>")
+		}
+		b.WriteString("</table>")
+	}
+	b.WriteString("</body></html>")
+	return b.String()
+}
+
+func htmlEscape(s string) string {
+	replacer := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&#39;")
+	return replacer.Replace(s)
 }

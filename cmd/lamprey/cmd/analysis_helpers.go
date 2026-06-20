@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"fmt"
 	"strings"
 
+	"github.com/loudmumble/lamprey/pkg/alert"
 	"github.com/loudmumble/lamprey/pkg/capture"
+	"github.com/loudmumble/lamprey/pkg/carve"
 	"github.com/loudmumble/lamprey/pkg/dns"
 	"github.com/loudmumble/lamprey/pkg/fingerprint"
 	"github.com/loudmumble/lamprey/pkg/flow"
@@ -285,4 +288,71 @@ func collectEnrichment(packets []*capture.ParsedPacket, geo *geoip.DB) []reporte
 		items = append(items, e)
 	}
 	return items
+}
+
+// alertCategories maps report section titles to alert categories.
+var alertCategories = map[string]string{
+	"Credential Detections": "credential",
+	"Anomalies":             "anomaly",
+	"DNS Threats":           "dns",
+	"IDS Signature Matches": "ids",
+	"IOC Matches":           "ioc",
+}
+
+func asString(v interface{}) string {
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+// alertsFromReport synthesizes alert events from the finding-bearing sections of
+// a built report.
+func alertsFromReport(report *reporter.TrafficReport) []alert.Event {
+	var events []alert.Event
+	for _, s := range report.Sections {
+		cat, ok := alertCategories[s.Title]
+		if !ok {
+			continue
+		}
+		for _, row := range s.Data {
+			ev := alert.Event{
+				Category: cat,
+				Severity: firstNonEmpty(asString(row["severity"]), "info"),
+				Fields:   map[string]string{},
+			}
+			ev.Name = firstNonEmpty(asString(row["signature"]), asString(row["type"]),
+				asString(row["domain"]), asString(row["indicator"]), s.Title)
+			ev.Message = firstNonEmpty(asString(row["description"]), asString(row["reason"]), ev.Name)
+			ev.Src = firstNonEmpty(asString(row["src_ip"]), asString(row["src"]))
+			ev.Dst = firstNonEmpty(asString(row["dst_ip"]), asString(row["dst"]))
+			for k, v := range row {
+				switch k {
+				case "severity", "src_ip", "dst_ip", "src", "dst", "description":
+					continue
+				}
+				ev.Fields[k] = asString(v)
+			}
+			events = append(events, ev)
+		}
+	}
+	return events
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// carveFromStreams extracts HTTP artifacts from reassembled streams into dir.
+func carveFromStreams(streams []*reassembly.ReassembledStream, dir string) ([]string, error) {
+	var all []carve.File
+	for _, s := range streams {
+		all = append(all, carve.CarveHTTP(s.Data, 0)...)
+	}
+	return carve.WriteFiles(dir, all)
 }

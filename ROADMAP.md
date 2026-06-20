@@ -192,7 +192,15 @@ dials a client and receives the broadcast. 224 tests green; all targets CGO-free
 
 ---
 
-## Phase 3 — Enrichment & intelligence
+## Phase 3 — Enrichment & intelligence — ✅ COMPLETE (2026-06-20)
+
+**Status:** implemented and verified end-to-end (dependency-free; MMDB GeoIP can
+layer on later). New packages: `pkg/flow` (bidirectional conversation accounting),
+`pkg/oui` (MAC vendor + LAA/multicast), `pkg/fingerprint` (p0f-style passive OS
+from SYN TTL/window/MSS — TCP options now parsed), `pkg/geoip` (CSV CIDR/range
+lookup, optional/inert without a DB), `pkg/ioc` (local IP/domain/hash feeds with
+parent-domain matching). Wired into `analyze` as Flows, IOC Matches, and Host
+Enrichment sections (`--flows/--ioc/--geoip`). 238 tests green; all targets CGO-free.
 
 ### 3.1 GeoIP + ASN enrichment
 - **What:** Optional MaxMind GeoLite2 lookup (country/city/ASN) on observed IPs.
@@ -226,7 +234,17 @@ dials a client and receives the broadcast. 224 tests green; all targets CGO-free
 
 ---
 
-## Phase 4 — Output, integration & alerting
+## Phase 4 — Output, integration & alerting — ✅ COMPLETE (2026-06-20)
+
+**Status:** implemented and verified end-to-end (dependency-free). New packages:
+`pkg/alert` (CEF/LEEF/syslog/JSONL formatters + file & webhook sinks, webhook
+tested via httptest), `pkg/carve` (HTTP artifact extraction, size-capped, path-
+sanitized, opt-in), `pkg/store` (append-only JSONL session persistence). Reporter
+gained SARIF 2.1.0 and self-contained HTML formats (HTML output is escaped).
+`config.LoadConfig` reads a YAML config over defaults. `analyze` gains
+`--alert-file/--alert-format/--alert-webhook`, `--carve`, `--save`, and now writes
+status to stderr so stdout stays clean for json/sarif/csv piping. 257 tests green;
+all targets CGO-free.
 
 ### 4.1 Alert/event outputs
 - **What:** Syslog (RFC 5424), **CEF/LEEF** for SIEM, JSON-lines to file, and webhook

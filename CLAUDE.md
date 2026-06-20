@@ -30,7 +30,7 @@ Real-time network traffic analysis and IDS. Sniffs live interfaces or parses PCA
 ```bash
 make build-local    # Build for current platform → build/lamprey
 make build          # Cross-compile (linux/amd64, darwin/amd64, windows/amd64)
-make test           # Run all tests (224 tests)
+make test           # Run all tests (257 tests)
 make test-short     # Short output test run
 ./install.sh        # Auto-detect OS, build only
 ./install.sh --install  # Build + copy to /usr/local/bin/
@@ -57,7 +57,15 @@ pkg/
   tls/              TLS ClientHello/ServerHello parsing, JA3/JA4 fingerprints
   scanner/          Aho-Corasick IDS engine (rule files + Suricata subset)
   filter/           tcpdump-style packet filter language (pure Go)
-  reporter/         Report assembly (JSON, Markdown, CSV, YAML)
+  flow/             Bidirectional flow/conversation accounting
+  oui/              MAC OUI vendor lookup
+  fingerprint/      p0f-style passive OS fingerprinting
+  geoip/            CSV-based GeoIP/ASN enrichment (optional)
+  ioc/              Local IOC (IP/domain/hash) matching
+  alert/            Alert formatters (CEF/LEEF/syslog/JSONL) + file/webhook sinks
+  carve/            HTTP artifact extraction (opt-in)
+  store/            Append-only JSONL session persistence
+  reporter/         Report assembly (JSON, Markdown, CSV, YAML, SARIF, HTML)
   stream/           WebSocket streaming server
   mcp/              MCP tool definitions (lamprey_analyze, lamprey_credentials, lamprey_hosts, lamprey_report)
 gui/                Wails desktop GUI (live sniffing dashboard)
@@ -83,6 +91,6 @@ lamprey serve                              # MCP server (stdio transport)
 ## Hard Rules
 - GitLab only — no GitHub
 - No libpcap dependency in PCAP analysis path — pure-Go parser only
-- All tests must stay green (224 and growing) — `make test` before committing
+- All tests must stay green (257 and growing) — `make test` before committing
 - `CGO_ENABLED=0` for all builds
 - WebSocket server binds to `127.0.0.1` by default — non-localhost requires explicit `--host` flag

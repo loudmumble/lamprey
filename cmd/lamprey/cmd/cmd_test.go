@@ -189,12 +189,15 @@ func TestAnalyzePcap(t *testing.T) {
 	pkt := buildRawPacket(54321, 80, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n"))
 	path := writeTempPcap(t, pkt)
 
-	stdout, _, err := executeCmd("analyze", path)
+	stdout, stderr, err := executeCmd("analyze", path)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(stdout, "Loaded 1 packets") {
-		t.Errorf("expected 'Loaded 1 packets', got: %s", stdout)
+	if !strings.Contains(stderr, "Loaded 1 packets") {
+		t.Errorf("expected 'Loaded 1 packets' on stderr, got: %s", stderr)
+	}
+	if !strings.Contains(stdout, "Lamprey Traffic Analysis Report") {
+		t.Errorf("expected report on stdout, got: %s", stdout)
 	}
 }
 
@@ -312,13 +315,14 @@ func TestAnalyzeMultiplePackets(t *testing.T) {
 	pkt2 := buildRawPacket(54322, 443, []byte("data"))
 	path := writeTempPcap(t, pkt1, pkt2)
 
-	stdout, _, err := executeCmd("analyze", path)
+	stdout, stderr, err := executeCmd("analyze", path)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(stdout, "Loaded 2 packets") {
-		t.Errorf("expected 'Loaded 2 packets', got: %s", stdout)
+	if !strings.Contains(stderr, "Loaded 2 packets") {
+		t.Errorf("expected 'Loaded 2 packets' on stderr, got: %s", stderr)
 	}
+	_ = stdout
 }
 
 func TestSubcommandExists(t *testing.T) {

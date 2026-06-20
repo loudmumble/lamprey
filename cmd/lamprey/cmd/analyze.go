@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/loudmumble/lamprey/pkg/alert"
 	"github.com/loudmumble/lamprey/pkg/anomaly"
 	"github.com/loudmumble/lamprey/pkg/capture"
 	"github.com/loudmumble/lamprey/pkg/config"
@@ -15,22 +16,28 @@ import (
 	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/reporter"
 	"github.com/loudmumble/lamprey/pkg/scanner"
+	"github.com/loudmumble/lamprey/pkg/store"
 	"github.com/loudmumble/lamprey/pkg/target"
 	"github.com/spf13/cobra"
 )
 
 var (
-	analyzeFormat      string
-	analyzeCredentials bool
-	analyzeAnomalies   bool
-	analyzeReassemble  bool
-	analyzeDNS         bool
-	analyzeTLS         bool
-	analyzeIDS         bool
-	analyzeFlows       bool
-	analyzeRulesFile   string
-	analyzeIOCFile     string
-	analyzeGeoIPFile   string
+	analyzeFormat       string
+	analyzeCredentials  bool
+	analyzeAnomalies    bool
+	analyzeReassemble   bool
+	analyzeDNS          bool
+	analyzeTLS          bool
+	analyzeIDS          bool
+	analyzeFlows        bool
+	analyzeRulesFile    string
+	analyzeIOCFile      string
+	analyzeGeoIPFile    string
+	analyzeAlertFile    string
+	analyzeAlertFormat  string
+	analyzeAlertWebhook string
+	analyzeCarveDir     string
+	analyzeSaveFile     string
 )
 
 var analyzeCmd = &cobra.Command{
@@ -39,6 +46,7 @@ var analyzeCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		w := cmd.OutOrStdout()
+		ew := cmd.ErrOrStderr() // status/diagnostics; keeps stdout clean for json/sarif/csv
 		pcapPath := args[0]
 
 		data, err := os.ReadFile(pcapPath)
@@ -52,7 +60,7 @@ var analyzeCmd = &cobra.Command{
 			return fmt.Errorf("parse PCAP: %w", err)
 		}
 
-		fmt.Fprintf(w, "Loaded %d packets from %s\n", len(packets), pcapPath)
+		fmt.Fprintf(ew, "Loaded %d packets from %s\n", len(packets), pcapPath)
 
 		// Protocol dissection
 		diss := dissector.NewProtocolDissector(true)
@@ -200,6 +208,52 @@ var analyzeCmd = &cobra.Command{
 			Duration:    duration,
 		})
 		fmt.Fprintln(w, rep.Render(report))
+
+		// Optional: emit findings as alerts (file and/or webhook).
+		events := alertsFromReport(report)
+		if analyzeAlertFile != "" && len(events) > 0 {
+			f, err := os.OpenFile(analyzeAlertFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+			if err != nil {
+				return fmt.Errorf("open alert file: %w", err)
+			}
+			defer f.Close()
+			if err := alert.EmitAll(&alert.WriterSink{W: f, Format: analyzeAlertFormat}, events); err != nil {
+				return err
+			}
+			fmt.Fprintf(ew, "Wrote %d alert(s) to %s (%s)\n", len(events), analyzeAlertFile, analyzeAlertFormat)
+		}
+		if analyzeAlertWebhook != "" && len(events) > 0 {
+			if err := alert.EmitAll(alert.NewWebhookSink(analyzeAlertWebhook), events); err != nil {
+				return fmt.Errorf("webhook: %w", err)
+			}
+			fmt.Fprintf(ew, "Posted %d alert(s) to webhook\n", len(events))
+		}
+
+		// Optional: carve HTTP artifacts from reassembled streams.
+		if analyzeCarveDir != "" {
+			if streams == nil {
+				re := reassembly.New()
+				re.AddMany(packets)
+				streams = re.Streams()
+			}
+			paths, err := carveFromStreams(streams, analyzeCarveDir)
+			if err != nil {
+				return fmt.Errorf("carve: %w", err)
+			}
+			fmt.Fprintf(ew, "Carved %d artifact(s) into %s\n", len(paths), analyzeCarveDir)
+		}
+
+		// Optional: persist a session record.
+		if analyzeSaveFile != "" {
+			st := store.Open(analyzeSaveFile)
+			rec := store.Record{Kind: "analysis", Source: pcapPath, Payload: map[string]interface{}{
+				"packets": len(packets), "findings": len(events), "sections": len(report.Sections),
+			}}
+			if err := st.Append(rec); err != nil {
+				return fmt.Errorf("save: %w", err)
+			}
+			fmt.Fprintf(ew, "Saved session record to %s\n", analyzeSaveFile)
+		}
 		return nil
 	},
 }
@@ -229,5 +283,10 @@ func init() {
 	analyzeCmd.Flags().BoolVar(&analyzeFlows, "flows", true, "Build bidirectional flow/conversation records")
 	analyzeCmd.Flags().StringVar(&analyzeIOCFile, "ioc", "", "Local IOC feed file (IPs/domains/hashes) to match")
 	analyzeCmd.Flags().StringVar(&analyzeGeoIPFile, "geoip", "", "GeoIP CSV (CIDR,country[,asn]) for host enrichment")
+	analyzeCmd.Flags().StringVar(&analyzeAlertFile, "alert-file", "", "Append findings as alerts to a file")
+	analyzeCmd.Flags().StringVar(&analyzeAlertFormat, "alert-format", "jsonl", "Alert format: jsonl, cef, leef, syslog")
+	analyzeCmd.Flags().StringVar(&analyzeAlertWebhook, "alert-webhook", "", "POST findings as JSON to this webhook URL")
+	analyzeCmd.Flags().StringVar(&analyzeCarveDir, "carve", "", "Extract HTTP artifacts into this directory (opt-in)")
+	analyzeCmd.Flags().StringVar(&analyzeSaveFile, "save", "", "Append a session record to a JSONL store")
 	rootCmd.AddCommand(analyzeCmd)
 }
