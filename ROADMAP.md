@@ -162,7 +162,15 @@ Full suite green (216 tests); all six cross-compile targets build CGO-free.
 
 ---
 
-## Phase 2 — Live operations
+## Phase 2 — Live operations — ✅ COMPLETE (2026-06-20)
+
+**Status:** implemented and verified. New `lamprey sniff` command (pure-Go
+raw-socket capture, tcpdump-style filter via new `pkg/filter`, write-to-PCAP via
+new `capture.PcapWriter`, `--count`/`--duration` limits, `--list`); live capture
+is Linux-only and errors cleanly without CAP_NET_RAW. `stream` command now feeds
+real analysis events from a PCAP replay (`--pcap`) or live interface (`--iface`)
+— the WebSocket broadcast path is proven end-to-end by an integration test that
+dials a client and receives the broadcast. 224 tests green; all targets CGO-free.
 
 ### 2.1 `lamprey sniff` CLI command
 - **What:** First-class live capture command on the existing raw-socket path:

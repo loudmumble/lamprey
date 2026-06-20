@@ -1,0 +1,147 @@
+package cmd
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/loudmumble/lamprey/pkg/capture"
+	"github.com/loudmumble/lamprey/pkg/detector"
+	"github.com/loudmumble/lamprey/pkg/dissector"
+	"github.com/loudmumble/lamprey/pkg/filter"
+	"github.com/spf13/cobra"
+)
+
+var (
+	sniffList     bool
+	sniffFilter   string
+	sniffWrite    string
+	sniffCount    int
+	sniffDuration time.Duration
+	sniffQuiet    bool
+)
+
+var sniffCmd = &cobra.Command{
+	Use:   "sniff [INTERFACE]",
+	Short: "Live-capture and analyze traffic on a network interface (Linux)",
+	Long: "Captures packets from a network interface via a pure-Go raw socket " +
+		"(no libpcap). Supports a tcpdump-style filter, writing to a PCAP file, " +
+		"and packet-count / duration limits. Live capture requires Linux and " +
+		"elevated privileges (CAP_NET_RAW).",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		w := cmd.OutOrStdout()
+
+		if sniffList {
+			return listInterfaces(cmd)
+		}
+		if len(args) != 1 {
+			return fmt.Errorf("specify an interface (or --list to enumerate)")
+		}
+		iface := args[0]
+
+		flt, err := filter.Compile(sniffFilter)
+		if err != nil {
+			return err
+		}
+
+		var pcapWriter *capture.PcapWriter
+		if sniffWrite != "" {
+			f, err := os.Create(sniffWrite)
+			if err != nil {
+				return fmt.Errorf("create pcap: %w", err)
+			}
+			defer f.Close()
+			pcapWriter = capture.NewPcapWriter(f)
+		}
+
+		ctx, cancel := context.WithCancel(cmd.Context())
+		defer cancel()
+		if sniffDuration > 0 {
+			ctx, cancel = context.WithTimeout(ctx, sniffDuration)
+			defer cancel()
+		}
+		// Stop cleanly on Ctrl-C.
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			<-sigCh
+			cancel()
+		}()
+
+		diss := dissector.NewProtocolDissector(true)
+		det := detector.NewCredentialDetector(true)
+
+		var mu sync.Mutex
+		matched := 0
+		fmt.Fprintf(w, "Sniffing on %s (filter=%q). Ctrl-C to stop.\n", iface, sniffFilter)
+
+		cap := capture.NewPacketCapture()
+		err = cap.StartLiveCaptureCtx(ctx, iface, func(p *capture.ParsedPacket) bool {
+			if !flt.Match(p) {
+				return true
+			}
+			mu.Lock()
+			matched++
+			n := matched
+			mu.Unlock()
+
+			if pcapWriter != nil {
+				_ = pcapWriter.WritePacket(p.Timestamp, p.RawData)
+			}
+			if !sniffQuiet {
+				printLive(w, diss, det, p)
+			}
+			if sniffCount > 0 && n >= sniffCount {
+				return false
+			}
+			return true
+		})
+		fmt.Fprintf(w, "\nCaptured %d matching packet(s).\n", matched)
+		return err
+	},
+}
+
+func printLive(w interface{ Write([]byte) (int, error) }, diss *dissector.ProtocolDissector, det *detector.CredentialDetector, p *capture.ParsedPacket) {
+	d := diss.Dissect(p)
+	src, dst := "?", "?"
+	if p.IP != nil {
+		src, dst = p.IP.SrcIP, p.IP.DstIP
+	}
+	sp, dp, _ := p.L4Ports()
+	line := fmt.Sprintf("[%.3f] %s:%d -> %s:%d  %s", p.Timestamp, src, sp, dst, dp, d.Protocol)
+	if creds := det.ScanPacket(p); len(creds) > 0 {
+		line += fmt.Sprintf("  !! %d credential(s)", len(creds))
+	}
+	fmt.Fprintln(w, line)
+}
+
+func listInterfaces(cmd *cobra.Command) error {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return err
+	}
+	w := cmd.OutOrStdout()
+	for _, i := range ifaces {
+		flags := "down"
+		if i.Flags&net.FlagUp != 0 {
+			flags = "up"
+		}
+		fmt.Fprintf(w, "%-16s %s\n", i.Name, flags)
+	}
+	return nil
+}
+
+func init() {
+	sniffCmd.Flags().BoolVar(&sniffList, "list", false, "List available interfaces and exit")
+	sniffCmd.Flags().StringVar(&sniffFilter, "filter", "", "Capture filter (e.g. \"tcp and port 443\")")
+	sniffCmd.Flags().StringVar(&sniffWrite, "write", "", "Write captured packets to a PCAP file")
+	sniffCmd.Flags().IntVar(&sniffCount, "count", 0, "Stop after N matching packets (0 = unlimited)")
+	sniffCmd.Flags().DurationVar(&sniffDuration, "duration", 0, "Stop after this duration (e.g. 30s)")
+	sniffCmd.Flags().BoolVar(&sniffQuiet, "quiet", false, "Suppress per-packet output")
+	rootCmd.AddCommand(sniffCmd)
+}
