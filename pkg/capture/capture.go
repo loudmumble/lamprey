@@ -173,6 +173,51 @@ func ParseUDPHeader(data []byte) (*UDPHeader, error) {
 	}, nil
 }
 
+// ICMPHeader represents a parsed ICMP (v4) header.
+type ICMPHeader struct {
+	Type     int
+	Code     int
+	Checksum int
+}
+
+// ParseICMPHeader parses an ICMP header from raw bytes.
+func ParseICMPHeader(data []byte) (*ICMPHeader, error) {
+	if len(data) < 4 {
+		return nil, fmt.Errorf("ICMP header too short: %d bytes (need 4)", len(data))
+	}
+	return &ICMPHeader{
+		Type:     int(data[0]),
+		Code:     int(data[1]),
+		Checksum: int(binary.BigEndian.Uint16(data[2:4])),
+	}, nil
+}
+
+// ARPPacket represents a parsed ARP packet.
+type ARPPacket struct {
+	Operation int // 1=request, 2=reply
+	SenderMAC string
+	SenderIP  string
+	TargetMAC string
+	TargetIP  string
+}
+
+// IsGratuitous reports whether sender and target IP match (gratuitous ARP).
+func (a *ARPPacket) IsGratuitous() bool { return a.SenderIP == a.TargetIP }
+
+// ParseARP parses an ARP packet (IPv4-over-Ethernet) from raw bytes.
+func ParseARP(data []byte) (*ARPPacket, error) {
+	if len(data) < 28 {
+		return nil, fmt.Errorf("ARP packet too short: %d bytes (need 28)", len(data))
+	}
+	return &ARPPacket{
+		Operation: int(binary.BigEndian.Uint16(data[6:8])),
+		SenderMAC: FormatMAC(data[8:14]),
+		SenderIP:  FormatIP(data[14:18]),
+		TargetMAC: FormatMAC(data[18:24]),
+		TargetIP:  FormatIP(data[24:28]),
+	}, nil
+}
+
 // IPv6 extension header numbers that are not upper-layer protocols. When the
 // Protocol/NextHeader field holds one of these, parsing must skip the extension
 // header and continue down the chain to find the upper-layer protocol.
@@ -203,6 +248,8 @@ type ParsedPacket struct {
 	IP        *IPHeader
 	TCP       *TCPHeader
 	UDP       *UDPHeader
+	ICMP      *ICMPHeader
+	ARP       *ARPPacket
 	Payload   []byte
 }
 
@@ -562,11 +609,25 @@ func (pc *PacketCapture) parsePacket(data []byte, timestamp float64) *ParsedPack
 		}
 		packet.IP = ip
 		l4Start = ipStart + hdrLen
+	case EthertypeARP:
+		if arp, err := ParseARP(data[ipStart:]); err == nil {
+			packet.ARP = arp
+		}
+		return packet
 	default:
 		return packet
 	}
 
 	switch packet.IP.Protocol {
+	case ProtoICMP:
+		if len(data) >= l4Start+4 {
+			if icmp, err := ParseICMPHeader(data[l4Start:]); err == nil {
+				packet.ICMP = icmp
+				if l4Start+4 < len(data) {
+					packet.Payload = data[l4Start+4:]
+				}
+			}
+		}
 	case ProtoTCP:
 		if len(data) < l4Start+20 {
 			return packet
@@ -635,6 +696,17 @@ func (pc *PacketCapture) PacketSummary(packet *ParsedPacket) map[string]interfac
 		summary["src_port"] = packet.UDP.SrcPort
 		summary["dst_port"] = packet.UDP.DstPort
 		summary["udp_length"] = packet.UDP.Length
+	}
+
+	if packet.ICMP != nil {
+		summary["icmp_type"] = packet.ICMP.Type
+		summary["icmp_code"] = packet.ICMP.Code
+	}
+
+	if packet.ARP != nil {
+		summary["arp_op"] = packet.ARP.Operation
+		summary["arp_sender"] = fmt.Sprintf("%s (%s)", packet.ARP.SenderIP, packet.ARP.SenderMAC)
+		summary["arp_target"] = packet.ARP.TargetIP
 	}
 
 	if len(packet.Payload) > 0 {

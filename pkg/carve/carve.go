@@ -5,12 +5,12 @@
 package carve
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+
+	"github.com/loudmumble/lamprey/pkg/httpx"
 )
 
 // DefaultMaxFileSize caps a single carved artifact.
@@ -23,65 +23,27 @@ type File struct {
 	Source      string // request path if seen, else ""
 }
 
-// CarveHTTP extracts response bodies (Content-Length framed) from a reassembled
-// server->client stream. Chunked transfer encoding is not decoded (documented
-// limitation) and such responses are skipped.
+// CarveHTTP extracts response bodies from a reassembled server->client stream.
+// It uses the HTTP parser, so chunked transfer-encoding and gzip/deflate
+// content-encoding are decoded before the artifact is emitted.
 func CarveHTTP(stream []byte, maxSize int) []File {
 	if maxSize <= 0 {
 		maxSize = DefaultMaxFileSize
 	}
 	var out []File
-	data := stream
-	for {
-		idx := bytes.Index(data, []byte("HTTP/1."))
-		if idx < 0 {
-			break
-		}
-		data = data[idx:]
-		hdrEnd := bytes.Index(data, []byte("\r\n\r\n"))
-		if hdrEnd < 0 {
-			break
-		}
-		header := string(data[:hdrEnd])
-		bodyStart := hdrEnd + 4
-
-		ctype := headerValue(header, "Content-Type")
-		clen := headerValue(header, "Content-Length")
-		if strings.EqualFold(headerValue(header, "Transfer-Encoding"), "chunked") || clen == "" {
-			// Skip undecodable / unframed body; continue past this header.
-			data = data[bodyStart:]
+	for _, m := range httpx.Parse(stream) {
+		if m.IsRequest || len(m.Body) == 0 {
 			continue
 		}
-		n, err := strconv.Atoi(strings.TrimSpace(clen))
-		if err != nil || n < 0 {
-			data = data[bodyStart:]
-			continue
+		body := m.Body
+		if len(body) > maxSize {
+			body = body[:maxSize]
 		}
-		if n > maxSize {
-			n = maxSize
-		}
-		if bodyStart+n > len(data) {
-			n = len(data) - bodyStart // truncated capture; carve what we have
-		}
-		if n > 0 {
-			body := make([]byte, n)
-			copy(body, data[bodyStart:bodyStart+n])
-			out = append(out, File{ContentType: ctype, Data: body})
-		}
-		data = data[bodyStart+n:]
+		data := make([]byte, len(body))
+		copy(data, body)
+		out = append(out, File{ContentType: m.Header("content-type"), Data: data})
 	}
 	return out
-}
-
-func headerValue(header, key string) string {
-	for _, line := range strings.Split(header, "\r\n") {
-		if i := strings.Index(line, ":"); i > 0 {
-			if strings.EqualFold(strings.TrimSpace(line[:i]), key) {
-				return strings.TrimSpace(line[i+1:])
-			}
-		}
-	}
-	return ""
 }
 
 // extByContentType maps common content types to file extensions.

@@ -8,21 +8,26 @@
 package tls
 
 import (
+	"crypto/ecdsa"
 	"crypto/md5"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Record / handshake constants.
 const (
 	recordHandshake   = 22
-	handshakeClient   = 1
-	handshakeServer   = 2
+	handshakeClient      = 1
+	handshakeServer      = 2
+	handshakeCertificate = 11
 
 	extServerName        = 0x0000
 	extSupportedGroups   = 0x000a
@@ -281,6 +286,90 @@ func parseU16List(d []byte) []int {
 		out = append(out, int(d[i])<<8|int(d[i+1]))
 	}
 	return out
+}
+
+// CertInfo summarizes the leaf certificate from a TLS Certificate message.
+type CertInfo struct {
+	Subject        string    `json:"subject"`
+	Issuer         string    `json:"issuer"`
+	DNSNames       []string  `json:"dns_names,omitempty"`
+	NotBefore      time.Time `json:"not_before"`
+	NotAfter       time.Time `json:"not_after"`
+	Expired        bool      `json:"expired"`
+	SelfSigned     bool      `json:"self_signed"`
+	PublicKeyBits  int       `json:"public_key_bits"`
+	SignatureAlgo  string    `json:"signature_algo"`
+	Warnings       []string  `json:"warnings,omitempty"`
+}
+
+// ParseCertificate parses a TLS Certificate handshake message and returns the
+// leaf certificate's details plus any security warnings (expired, self-signed,
+// weak key, weak signature). Works for TLS 1.2-style Certificate messages.
+func ParseCertificate(data []byte) (*CertInfo, error) {
+	htype, body, err := handshakeBody(data)
+	if err != nil {
+		return nil, err
+	}
+	if htype != handshakeCertificate {
+		return nil, fmt.Errorf("tls: not a Certificate message (handshake type %d)", htype)
+	}
+	c := &cursor{b: body}
+	// certificate_list length (3 bytes), then for each: cert length (3) + DER.
+	if _, err := c.u24(); err != nil {
+		return nil, err
+	}
+	certLen, err := c.u24()
+	if err != nil {
+		return nil, err
+	}
+	der, err := c.bytes(certLen)
+	if err != nil {
+		return nil, err
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, fmt.Errorf("tls: parse leaf cert: %w", err)
+	}
+
+	info := &CertInfo{
+		Subject:       cert.Subject.String(),
+		Issuer:        cert.Issuer.String(),
+		DNSNames:      cert.DNSNames,
+		NotBefore:     cert.NotBefore,
+		NotAfter:      cert.NotAfter,
+		SelfSigned:    cert.Subject.String() == cert.Issuer.String(),
+		SignatureAlgo: cert.SignatureAlgorithm.String(),
+	}
+	now := time.Now()
+	info.Expired = now.After(cert.NotAfter) || now.Before(cert.NotBefore)
+	info.PublicKeyBits = publicKeyBits(cert)
+
+	if info.Expired {
+		info.Warnings = append(info.Warnings, "certificate expired or not yet valid")
+	}
+	if info.SelfSigned {
+		info.Warnings = append(info.Warnings, "self-signed certificate")
+	}
+	if info.PublicKeyBits > 0 && info.PublicKeyBits < 2048 {
+		info.Warnings = append(info.Warnings, fmt.Sprintf("weak public key (%d bits)", info.PublicKeyBits))
+	}
+	switch cert.SignatureAlgorithm {
+	case x509.MD2WithRSA, x509.MD5WithRSA, x509.SHA1WithRSA, x509.DSAWithSHA1, x509.ECDSAWithSHA1:
+		info.Warnings = append(info.Warnings, "weak signature algorithm: "+cert.SignatureAlgorithm.String())
+	}
+	return info, nil
+}
+
+func publicKeyBits(cert *x509.Certificate) int {
+	switch pub := cert.PublicKey.(type) {
+	case *rsa.PublicKey:
+		return pub.N.BitLen()
+	case *ecdsa.PublicKey:
+		if pub.Curve != nil {
+			return pub.Curve.Params().BitSize
+		}
+	}
+	return 0
 }
 
 // ParseServerHello parses a ServerHello from a TLS handshake record.

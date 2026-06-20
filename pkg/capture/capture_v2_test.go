@@ -263,3 +263,37 @@ func TestInvalidMagic(t *testing.T) {
 		t.Error("expected error for invalid magic")
 	}
 }
+
+func TestParseICMP(t *testing.T) {
+	icmp := []byte{8, 0, 0, 0, 0, 1, 0, 1} // echo request
+	frame := append(ethHdr(EthertypeIPv4), ipv4Hdr(ProtoICMP, "10.0.0.1", "10.0.0.2", len(icmp))...)
+	frame = append(frame, icmp...)
+	pc := NewPacketCapture()
+	pkts, err := pc.LoadPcapBytes(legacyPcap(PcapMagicLE, [][]byte{frame}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkts[0].ICMP == nil || pkts[0].ICMP.Type != 8 {
+		t.Fatalf("expected ICMP echo request, got %+v", pkts[0].ICMP)
+	}
+}
+
+func TestParseARP(t *testing.T) {
+	arp := make([]byte, 28)
+	arp[1], arp[5] = 0x01, 0x04 // hw=ethernet, hlen
+	arp[7] = 0x02               // reply
+	copy(arp[8:14], []byte{0xaa, 0xbb, 0xcc, 0x11, 0x22, 0x33})
+	arp[14], arp[15], arp[16], arp[17] = 192, 168, 1, 1
+	frame := append(ethHdr(EthertypeARP), arp...)
+	pc := NewPacketCapture()
+	pkts, err := pc.LoadPcapBytes(legacyPcap(PcapMagicLE, [][]byte{frame}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkts[0].ARP == nil || pkts[0].ARP.Operation != 2 {
+		t.Fatalf("expected ARP reply, got %+v", pkts[0].ARP)
+	}
+	if pkts[0].ARP.SenderIP != "192.168.1.1" {
+		t.Errorf("ARP sender IP wrong: %s", pkts[0].ARP.SenderIP)
+	}
+}

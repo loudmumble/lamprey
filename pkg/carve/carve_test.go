@@ -22,10 +22,14 @@ func TestCarveHTTPContentLength(t *testing.T) {
 	}
 }
 
-func TestCarveSkipsChunked(t *testing.T) {
-	stream := []byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
-	if files := CarveHTTP(stream, 0); len(files) != 0 {
-		t.Errorf("chunked should be skipped, got %d files", len(files))
+func TestCarveDecodesChunked(t *testing.T) {
+	stream := []byte("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+	files := CarveHTTP(stream, 0)
+	if len(files) != 1 {
+		t.Fatalf("expected 1 carved file from chunked body, got %d", len(files))
+	}
+	if string(files[0].Data) != "hello world" {
+		t.Errorf("chunked body not de-chunked: %q", files[0].Data)
 	}
 }
 

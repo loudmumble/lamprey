@@ -250,3 +250,52 @@ func TestAnalyzeNoIPReturnsEmpty(t *testing.T) {
 		t.Errorf("expected no anomalies for packet without IP, got %d", len(results))
 	}
 }
+
+func TestARPSpoofDetection(t *testing.T) {
+	ad := NewAnomalyDetector(2.0)
+	arp := func(ip, mac string) *capture.ParsedPacket {
+		return &capture.ParsedPacket{ARP: &capture.ARPPacket{SenderIP: ip, SenderMAC: mac}}
+	}
+	ad.Analyze(arp("10.0.0.1", "aa:aa:aa:aa:aa:aa"))
+	res := ad.Analyze(arp("10.0.0.1", "bb:bb:bb:bb:bb:bb"))
+	found := false
+	for _, a := range res {
+		if a.AnomalyType == TypeARPSpoof {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected ARP spoof detection, got %+v", res)
+	}
+}
+
+func TestICMPSweepDetection(t *testing.T) {
+	ad := NewAnomalyDetector(2.0)
+	triggered := false
+	for i := 0; i < 20; i++ {
+		pkt := &capture.ParsedPacket{
+			IP:   &capture.IPHeader{Version: 4, SrcIP: "10.0.0.99", DstIP: "10.0.0." + itoaA(i)},
+			ICMP: &capture.ICMPHeader{Type: 8},
+		}
+		for _, a := range ad.Analyze(pkt) {
+			if a.AnomalyType == TypeICMPSweep {
+				triggered = true
+			}
+		}
+	}
+	if !triggered {
+		t.Error("expected ICMP sweep detection")
+	}
+}
+
+func itoaA(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	return string(b)
+}

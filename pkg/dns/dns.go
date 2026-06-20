@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"strings"
 )
 
@@ -48,17 +49,39 @@ type Question struct {
 	Class int    `json:"class"`
 }
 
-// Message is a parsed DNS message (header + questions). Answers are counted but
-// not fully decoded — the heuristics here operate on queried names and types.
+// ResourceRecord is a decoded DNS answer record (A/AAAA/CNAME/TXT/NS).
+type ResourceRecord struct {
+	Name  string `json:"name"`
+	Type  int    `json:"type"`
+	TTL   uint32 `json:"ttl"`
+	Value string `json:"value"` // IP for A/AAAA, target for CNAME/NS, text for TXT
+}
+
+// Message is a parsed DNS message (header, questions, and decoded answers).
 type Message struct {
-	ID           int        `json:"id"`
-	Response     bool       `json:"response"`
-	Opcode       int        `json:"opcode"`
-	RCode        int        `json:"rcode"`
-	Questions    []Question `json:"questions"`
-	AnswerCount  int        `json:"answer_count"`
-	NSCount      int        `json:"ns_count"`
-	AddtlCount   int        `json:"additional_count"`
+	ID          int              `json:"id"`
+	Response    bool             `json:"response"`
+	Opcode      int              `json:"opcode"`
+	RCode       int              `json:"rcode"`
+	Questions   []Question       `json:"questions"`
+	Answers     []ResourceRecord `json:"answers,omitempty"`
+	AnswerCount int              `json:"answer_count"`
+	NSCount     int              `json:"ns_count"`
+	AddtlCount  int              `json:"additional_count"`
+}
+
+// IsNXDomain reports whether the message is a non-existent-domain response.
+func (m *Message) IsNXDomain() bool { return m.Response && m.RCode == 3 }
+
+// ResolvedIPs returns the A/AAAA addresses from the answer section.
+func (m *Message) ResolvedIPs() []string {
+	var ips []string
+	for _, a := range m.Answers {
+		if a.Type == TypeA || a.Type == TypeAAAA {
+			ips = append(ips, a.Value)
+		}
+	}
+	return ips
 }
 
 var errShort = errors.New("dns: message too short")
@@ -97,7 +120,61 @@ func Parse(payload []byte) (*Message, error) {
 		})
 		offset = next + 4
 	}
+
+	// Decode the answer section (best-effort; stops on malformed data).
+	for i := 0; i < m.AnswerCount; i++ {
+		rr, next, err := readRecord(payload, offset)
+		if err != nil {
+			break
+		}
+		m.Answers = append(m.Answers, rr)
+		offset = next
+	}
 	return m, nil
+}
+
+func readRecord(data []byte, offset int) (ResourceRecord, int, error) {
+	be16 := func(b []byte) int { return int(b[0])<<8 | int(b[1]) }
+	name, next, err := readName(data, offset)
+	if err != nil {
+		return ResourceRecord{}, 0, err
+	}
+	if next+10 > len(data) {
+		return ResourceRecord{}, 0, errShort
+	}
+	rr := ResourceRecord{
+		Name: name,
+		Type: be16(data[next : next+2]),
+		TTL:  uint32(data[next+4])<<24 | uint32(data[next+5])<<16 | uint32(data[next+6])<<8 | uint32(data[next+7]),
+	}
+	rdLen := be16(data[next+8 : next+10])
+	rdStart := next + 10
+	if rdStart+rdLen > len(data) {
+		return ResourceRecord{}, 0, errShort
+	}
+	rdata := data[rdStart : rdStart+rdLen]
+	switch rr.Type {
+	case TypeA:
+		if len(rdata) == 4 {
+			rr.Value = fmt.Sprintf("%d.%d.%d.%d", rdata[0], rdata[1], rdata[2], rdata[3])
+		}
+	case TypeAAAA:
+		if len(rdata) == 16 {
+			rr.Value = net.IP(rdata).String()
+		}
+	case TypeCNAME, TypeNS:
+		if v, _, e := readName(data, rdStart); e == nil {
+			rr.Value = v
+		}
+	case TypeTXT:
+		if len(rdata) > 1 {
+			tlen := int(rdata[0])
+			if 1+tlen <= len(rdata) {
+				rr.Value = string(rdata[1 : 1+tlen])
+			}
+		}
+	}
+	return rr, rdStart + rdLen, nil
 }
 
 // readName decodes a (possibly compressed) DNS name starting at offset and

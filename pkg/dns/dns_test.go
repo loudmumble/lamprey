@@ -114,3 +114,45 @@ func TestShannonEntropy(t *testing.T) {
 		t.Errorf("4 distinct chars should be ~2.0 bits, got %f", e)
 	}
 }
+
+func TestParseAnswersARecord(t *testing.T) {
+	// Response: question example.com A, answer A 1.2.3.4 via name pointer.
+	msg := []byte{
+		0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+	}
+	for _, l := range []string{"example", "com"} {
+		msg = append(msg, byte(len(l)))
+		msg = append(msg, []byte(l)...)
+	}
+	msg = append(msg, 0x00, 0x00, 0x01, 0x00, 0x01) // qtype A, class IN
+	// answer
+	msg = append(msg, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x0E, 0x10, 0x00, 0x04, 1, 2, 3, 4)
+
+	m, err := Parse(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.Response {
+		t.Error("expected response")
+	}
+	if len(m.Answers) != 1 || m.Answers[0].Value != "1.2.3.4" {
+		t.Fatalf("answer wrong: %+v", m.Answers)
+	}
+	ips := m.ResolvedIPs()
+	if len(ips) != 1 || ips[0] != "1.2.3.4" {
+		t.Errorf("ResolvedIPs wrong: %v", ips)
+	}
+}
+
+func TestNXDomain(t *testing.T) {
+	msg := []byte{0x12, 0x34, 0x81, 0x83, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	for _, l := range []string{"nope", "invalid"} {
+		msg = append(msg, byte(len(l)))
+		msg = append(msg, []byte(l)...)
+	}
+	msg = append(msg, 0x00, 0x00, 0x01, 0x00, 0x01)
+	m, _ := Parse(msg)
+	if !m.IsNXDomain() {
+		t.Errorf("expected NXDOMAIN, rcode=%d", m.RCode)
+	}
+}

@@ -22,6 +22,8 @@ const (
 	TypePayloadSize     AnomalyType = "payload_size"
 	TypeTimingAnomaly   AnomalyType = "timing_anomaly"
 	TypeProtocolAnomaly AnomalyType = "protocol_anomaly"
+	TypeARPSpoof        AnomalyType = "arp_spoof"
+	TypeICMPSweep       AnomalyType = "icmp_sweep"
 )
 
 // TrafficBaseline tracks running statistics for a traffic metric.
@@ -146,6 +148,8 @@ type AnomalyDetector struct {
 	lastTimestamp   map[string]float64
 	seenPorts       map[string]map[int]bool
 	knownFlows      map[string]bool
+	ipToMAC         map[string]string         // ARP: IP -> last-seen MAC
+	icmpTargets     map[string]map[string]bool // ICMP echo: src -> set of dst IPs
 	mu              sync.Mutex
 }
 
@@ -158,6 +162,8 @@ func NewAnomalyDetector(threshold float64) *AnomalyDetector {
 		lastTimestamp:   make(map[string]float64),
 		seenPorts:       make(map[string]map[int]bool),
 		knownFlows:      make(map[string]bool),
+		ipToMAC:         make(map[string]string),
+		icmpTargets:     make(map[string]map[string]bool),
 	}
 }
 
@@ -167,6 +173,48 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 	defer d.mu.Unlock()
 
 	var results []*Anomaly
+
+	// ARP spoofing: an IP suddenly mapping to a different MAC.
+	if packet.ARP != nil {
+		ip, mac := packet.ARP.SenderIP, packet.ARP.SenderMAC
+		if ip != "" && mac != "" && mac != "00:00:00:00:00:00" {
+			if prev, ok := d.ipToMAC[ip]; ok && prev != mac {
+				results = append(results, &Anomaly{
+					AnomalyType: TypeARPSpoof,
+					Description: fmt.Sprintf("ARP conflict: %s moved from %s to %s", ip, prev, mac),
+					Score:       0.9,
+					SrcIP:       ip,
+					Timestamp:   packet.Timestamp,
+					Details:     map[string]interface{}{"ip": ip, "old_mac": prev, "new_mac": mac},
+				})
+			}
+			d.ipToMAC[ip] = mac
+		}
+		d.Anomalies = append(d.Anomalies, results...)
+		return results
+	}
+
+	// ICMP echo sweep: one source pinging many distinct destinations.
+	if packet.ICMP != nil && packet.ICMP.Type == 8 && packet.IP != nil { // type 8 = echo request
+		src := packet.IP.SrcIP
+		if _, ok := d.icmpTargets[src]; !ok {
+			d.icmpTargets[src] = make(map[string]bool)
+		}
+		d.icmpTargets[src][packet.IP.DstIP] = true
+		if len(d.icmpTargets[src]) == 15 { // emit once when crossing the threshold
+			results = append(results, &Anomaly{
+				AnomalyType: TypeICMPSweep,
+				Description: fmt.Sprintf("Possible ICMP sweep from %s: %d distinct targets", src, len(d.icmpTargets[src])),
+				Score:       0.7,
+				SrcIP:       src,
+				Timestamp:   packet.Timestamp,
+				Details:     map[string]interface{}{"target_count": len(d.icmpTargets[src])},
+			})
+		}
+		d.Anomalies = append(d.Anomalies, results...)
+		return results
+	}
+
 	fk := FlowKey(packet)
 	if fk == "" {
 		return results
@@ -330,5 +378,7 @@ func (d *AnomalyDetector) Reset() {
 	d.lastTimestamp = make(map[string]float64)
 	d.seenPorts = make(map[string]map[int]bool)
 	d.knownFlows = make(map[string]bool)
+	d.ipToMAC = make(map[string]string)
+	d.icmpTargets = make(map[string]map[string]bool)
 	d.Anomalies = nil
 }
