@@ -9,7 +9,10 @@ Real-time network traffic analysis and Intrusion Detection System (IDS). Lamprey
 ## Features
 
 - **Live Interface Sniffing** -- Bind to any network interface for real-time traffic monitoring (no libpcap required). Linux-only (raw AF_PACKET socket); file analysis works on all platforms.
-- **IDS Signature Scanner** -- High-performance multi-pattern matching engine for detecting exploit payloads (e.g., Log4Shell).
+- **IDS Signature Scanner** -- Aho-Corasick multi-pattern engine; built-in signatures plus YAML/JSON rule files and a Suricata-subset importer. Exposed via `lamprey scan` and `analyze --ids`.
+- **DNS analysis** -- parses DNS over UDP/TCP and flags tunneling and DGA domains via entropy heuristics.
+- **TLS fingerprinting** -- extracts SNI/ALPN/versions and computes JA3 and JA4 fingerprints from the clear-text handshake (no decryption).
+- **Credential detection v2** -- passwords, API keys, private keys, JWTs, NTLM, and provider tokens (GitHub/Slack/Google/Stripe) with validators and entropy gating.
 - **Premium Wails GUI** -- Glassmorphism dashboard with real-time packet visualization and security alerts.
 - **PCAP & PCAPNG analysis** -- load and parse both classic `.pcap` (little/big-endian, microsecond and nanosecond) and `.pcapng` files with a pure-Go parser. Streaming loader keeps memory bounded on large captures.
 - **IPv4, IPv6, TCP & UDP** -- full layer 2-4 parsing including IPv6 extension-header chains and UDP payloads.
@@ -289,7 +292,9 @@ pkg/
   anomaly/         -- Statistical anomaly detection with per-flow baselines
   target/          -- Host profiling: services, OS hints, peer tracking
   reassembly/      -- TCP stream reassembly (ordered, deduplicated byte streams)
-  scanner/         -- IDS signature matching engine (used by the live GUI)
+  dns/             -- DNS message parsing + tunneling/DGA detection
+  tls/             -- TLS ClientHello/ServerHello parsing, JA3/JA4 fingerprints
+  scanner/         -- Aho-Corasick IDS engine (rule files + Suricata subset)
   reporter/        -- Report assembly and rendering (JSON, Markdown, CSV, YAML)
   stream/          -- WebSocket streaming server (gorilla/websocket)
   mcp/             -- MCP tool definitions and execution logic

@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/loudmumble/lamprey/pkg/anomaly"
 	"github.com/loudmumble/lamprey/pkg/capture"
@@ -11,6 +12,7 @@ import (
 	"github.com/loudmumble/lamprey/pkg/dissector"
 	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/reporter"
+	"github.com/loudmumble/lamprey/pkg/scanner"
 	"github.com/loudmumble/lamprey/pkg/target"
 	"github.com/spf13/cobra"
 )
@@ -20,6 +22,10 @@ var (
 	analyzeCredentials bool
 	analyzeAnomalies   bool
 	analyzeReassemble  bool
+	analyzeDNS         bool
+	analyzeTLS         bool
+	analyzeIDS         bool
+	analyzeRulesFile   string
 )
 
 var analyzeCmd = &cobra.Command{
@@ -51,6 +57,14 @@ var analyzeCmd = &cobra.Command{
 			dissections[i] = d.Summary()
 		}
 
+		// Build reassembled TCP streams once if any stream-based analysis needs them.
+		var streams []*reassembly.ReassembledStream
+		if analyzeReassemble || analyzeTLS || analyzeIDS {
+			re := reassembly.New()
+			re.AddMany(packets)
+			streams = re.Streams()
+		}
+
 		// Credential detection. With --reassemble, TCP streams are reconstructed
 		// first so credentials split across segment boundaries are caught; UDP is
 		// still scanned per-packet.
@@ -58,9 +72,7 @@ var analyzeCmd = &cobra.Command{
 		if analyzeCredentials {
 			det := detector.NewCredentialDetector(true)
 			if analyzeReassemble {
-				re := reassembly.New()
-				re.AddMany(packets)
-				for _, s := range re.Streams() {
+				for _, s := range streams {
 					for _, f := range det.ScanPayload(s.Data) {
 						f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
 						f.SrcPort, f.DstPort = s.SrcPort, s.DstPort
@@ -91,6 +103,34 @@ var analyzeCmd = &cobra.Command{
 			}
 		}
 
+		// DNS tunneling / DGA detection
+		var dnsItems []reporter.SummaryItem
+		if analyzeDNS {
+			dnsItems = collectDNSThreats(packets)
+		}
+
+		// TLS fingerprinting (SNI, JA3, JA4)
+		var tlsItems []reporter.SummaryItem
+		if analyzeTLS {
+			tlsItems = collectTLS(packets, streams)
+		}
+
+		// IDS signature scanning
+		var idsItems []reporter.SummaryItem
+		if analyzeIDS {
+			sc := scanner.NewScanner().WithDefaults()
+			if analyzeRulesFile != "" {
+				rulesData, err := os.ReadFile(analyzeRulesFile)
+				if err != nil {
+					return fmt.Errorf("read rules file: %w", err)
+				}
+				if _, err := loadRulesByExt(sc, analyzeRulesFile, rulesData); err != nil {
+					return err
+				}
+			}
+			idsItems = collectIDS(sc, packets, streams)
+		}
+
 		// Target identification
 		ti := target.NewTargetIdentifier()
 		ti.ProcessMany(packets)
@@ -112,6 +152,9 @@ var analyzeCmd = &cobra.Command{
 			Dissections: dissections,
 			Credentials: credItems,
 			Anomalies:   anomalyItems,
+			DNSThreats:  dnsItems,
+			TLSInfo:     tlsItems,
+			Signatures:  idsItems,
 			Hosts:       hostItems,
 			PacketCount: len(packets),
 			Duration:    duration,
@@ -121,10 +164,27 @@ var analyzeCmd = &cobra.Command{
 	},
 }
 
+// loadRulesByExt loads IDS rules into sc, choosing the parser by file extension:
+// .json -> JSON, .rules/.suricata -> Suricata subset, otherwise YAML.
+func loadRulesByExt(sc *scanner.Scanner, path string, data []byte) (int, error) {
+	switch {
+	case strings.HasSuffix(path, ".json"):
+		return sc.LoadRulesJSON(data)
+	case strings.HasSuffix(path, ".rules"), strings.HasSuffix(path, ".suricata"):
+		return sc.LoadSuricataRules(data)
+	default:
+		return sc.LoadRulesYAML(data)
+	}
+}
+
 func init() {
 	analyzeCmd.Flags().StringVar(&analyzeFormat, "format", "json", "Output format (json, table, csv, yaml)")
 	analyzeCmd.Flags().BoolVar(&analyzeCredentials, "credentials", true, "Scan for credentials")
 	analyzeCmd.Flags().BoolVar(&analyzeAnomalies, "anomalies", true, "Detect anomalies")
 	analyzeCmd.Flags().BoolVar(&analyzeReassemble, "reassemble", false, "Reassemble TCP streams before credential scanning (catches secrets split across packets)")
+	analyzeCmd.Flags().BoolVar(&analyzeDNS, "dns", true, "Detect DNS tunneling / DGA domains")
+	analyzeCmd.Flags().BoolVar(&analyzeTLS, "tls", true, "Fingerprint TLS handshakes (SNI, JA3, JA4)")
+	analyzeCmd.Flags().BoolVar(&analyzeIDS, "ids", true, "Scan payloads with the IDS signature engine")
+	analyzeCmd.Flags().StringVar(&analyzeRulesFile, "rules", "", "Additional IDS rules file (.yaml/.json/.rules)")
 	rootCmd.AddCommand(analyzeCmd)
 }

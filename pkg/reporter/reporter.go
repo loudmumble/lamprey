@@ -103,6 +103,9 @@ type BuildReportOpts struct {
 	Credentials []SummaryItem
 	Anomalies   []SummaryItem
 	Hosts       []SummaryItem
+	DNSThreats  []SummaryItem
+	TLSInfo     []SummaryItem
+	Signatures  []SummaryItem
 	PacketCount int
 	Duration    float64
 }
@@ -141,6 +144,33 @@ func (r *TrafficReporter) BuildReport(opts BuildReportOpts) *TrafficReport {
 			section.Add(a.Summary())
 		}
 		section.Summary = fmt.Sprintf("%d anomaly/anomalies detected", len(opts.Anomalies))
+		report.AddSection(section)
+	}
+
+	if len(opts.DNSThreats) > 0 {
+		section := NewReportSection("DNS Threats")
+		for _, d := range opts.DNSThreats {
+			section.Add(d.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d suspicious DNS query/queries (tunneling/DGA)", len(opts.DNSThreats))
+		report.AddSection(section)
+	}
+
+	if len(opts.TLSInfo) > 0 {
+		section := NewReportSection("TLS Fingerprints")
+		for _, t := range opts.TLSInfo {
+			section.Add(t.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d TLS handshake(s) fingerprinted", len(opts.TLSInfo))
+		report.AddSection(section)
+	}
+
+	if len(opts.Signatures) > 0 {
+		section := NewReportSection("IDS Signature Matches")
+		for _, s := range opts.Signatures {
+			section.Add(s.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d IDS signature match(es)", len(opts.Signatures))
 		report.AddSection(section)
 	}
 

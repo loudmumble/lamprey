@@ -109,7 +109,16 @@ cross-compile targets build with `CGO_ENABLED=0`; full suite green; race-clean.
 
 ---
 
-## Phase 1 — Detection depth
+## Phase 1 — Detection depth — ✅ COMPLETE (2026-06-20)
+
+**Status:** all items implemented, tested, and verified end-to-end. New packages:
+`pkg/dns` (parser + tunneling/DGA), `pkg/tls` (ClientHello/ServerHello + JA3 +
+JA4). `pkg/scanner` rebuilt as an Aho-Corasick multi-pattern engine with
+YAML/JSON rule files and a Suricata-subset importer; wired into `analyze`
+(`--dns/--tls/--ids/--rules`) and a new `lamprey scan` command. `pkg/detector`
+gained JWT/NTLM/provider-token patterns with validators and an entropy-gated
+generic matcher. `pkg/dissector` added DHCP/NTP/SNMP/SMB/RDP/LDAP/MQTT/SIP/HTTP2.
+Full suite green (216 tests); all six cross-compile targets build CGO-free.
 
 ### 1.1 DNS dissection + tunneling/DGA detection *(depends on 0.1)*
 - **What:** Parse DNS over UDP/TCP (qname, qtype, rcode, answers). Heuristics for

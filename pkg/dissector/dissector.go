@@ -25,6 +25,15 @@ const (
 	ProtoMySQL    AppProtocol = "mysql"
 	ProtoPostgres AppProtocol = "postgres"
 	ProtoRedis    AppProtocol = "redis"
+	ProtoDHCP     AppProtocol = "dhcp"
+	ProtoNTP      AppProtocol = "ntp"
+	ProtoSNMP     AppProtocol = "snmp"
+	ProtoSMB      AppProtocol = "smb"
+	ProtoRDP      AppProtocol = "rdp"
+	ProtoLDAP     AppProtocol = "ldap"
+	ProtoMQTT     AppProtocol = "mqtt"
+	ProtoSIP      AppProtocol = "sip"
+	ProtoHTTP2    AppProtocol = "http2"
 	ProtoUnknown  AppProtocol = "unknown"
 )
 
@@ -45,6 +54,20 @@ var PortMap = map[int]AppProtocol{
 	3306: ProtoMySQL,
 	5432: ProtoPostgres,
 	6379: ProtoRedis,
+	67:   ProtoDHCP,
+	68:   ProtoDHCP,
+	123:  ProtoNTP,
+	161:  ProtoSNMP,
+	162:  ProtoSNMP,
+	139:  ProtoSMB,
+	445:  ProtoSMB,
+	3389: ProtoRDP,
+	389:  ProtoLDAP,
+	636:  ProtoLDAP,
+	1883: ProtoMQTT,
+	8883: ProtoMQTT,
+	5060: ProtoSIP,
+	5061: ProtoSIP,
 }
 
 // Cleartext protocols that typically carry unencrypted traffic.
@@ -56,6 +79,8 @@ var cleartextProtocols = map[AppProtocol]bool{
 	ProtoPOP3:   true,
 	ProtoIMAP:   true,
 	ProtoRedis:  true,
+	ProtoHTTP2:  true,
+	ProtoSIP:    true,
 }
 
 // Compiled payload signature patterns.
@@ -66,6 +91,10 @@ var (
 	ftpBannerRe    = regexp.MustCompile(`^220[\s-]`)
 	smtpBannerRe   = regexp.MustCompile(`(?i)^(220|250|354|EHLO|HELO|MAIL FROM|RCPT TO)`)
 	redisCmdRe     = regexp.MustCompile(`^\*\d+\r\n\$\d+\r\n`)
+	sipRe          = regexp.MustCompile(`^(INVITE|REGISTER|OPTIONS|BYE|ACK|CANCEL|SUBSCRIBE|NOTIFY)\s+sips?:|^SIP/2\.0`)
+	http2Preface   = []byte("PRI * HTTP/2.0\r\n")
+	smbSig         = []byte("\xffSMB")  // SMB1
+	smb2Sig        = []byte("\xfeSMB")  // SMB2/3
 )
 
 // DissectionResult is the result of protocol dissection on a single packet.
@@ -251,6 +280,25 @@ func (pd *ProtocolDissector) checkSignature(payload []byte) *DissectionResult {
 			Protocol:   ProtoRedis,
 			Confidence: 0.90,
 			Method:     "signature",
+		}
+	}
+
+	if len(payload) >= len(http2Preface) && string(payload[:len(http2Preface)]) == string(http2Preface) {
+		return &DissectionResult{Protocol: ProtoHTTP2, Confidence: 0.99, Method: "signature"}
+	}
+
+	if sipRe.MatchString(payloadStr) {
+		return &DissectionResult{Protocol: ProtoSIP, Confidence: 0.9, Method: "signature"}
+	}
+
+	if len(payload) >= 8 {
+		// SMB headers: 4-byte server component at offset 4 (NetBIOS framing) or 0.
+		for _, off := range []int{0, 4} {
+			if len(payload) >= off+4 {
+				if string(payload[off:off+4]) == string(smbSig) || string(payload[off:off+4]) == string(smb2Sig) {
+					return &DissectionResult{Protocol: ProtoSMB, Confidence: 0.95, Method: "signature"}
+				}
+			}
 		}
 	}
 

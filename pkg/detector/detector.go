@@ -3,7 +3,9 @@
 package detector
 
 import (
+	"encoding/base64"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 
@@ -23,6 +25,13 @@ const (
 	TypePrivateKey    CredentialType = "private_key"
 	TypeDatabaseURI   CredentialType = "database_uri"
 	TypeGenericSecret CredentialType = "generic_secret"
+	TypeJWT           CredentialType = "jwt"
+	TypeNTLM          CredentialType = "ntlm"
+	TypeGitHubToken   CredentialType = "github_token"
+	TypeSlackToken    CredentialType = "slack_token"
+	TypeGoogleAPIKey  CredentialType = "google_api_key"
+	TypeStripeKey     CredentialType = "stripe_key"
+	TypeSlackWebhook  CredentialType = "slack_webhook"
 )
 
 // Severity represents the severity level of a credential finding.
@@ -47,6 +56,13 @@ var SeverityMap = map[CredentialType]Severity{
 	TypePrivateKey:    SeverityCritical,
 	TypeDatabaseURI:   SeverityCritical,
 	TypeGenericSecret: SeverityMedium,
+	TypeJWT:           SeverityHigh,
+	TypeNTLM:          SeverityHigh,
+	TypeGitHubToken:   SeverityCritical,
+	TypeSlackToken:    SeverityCritical,
+	TypeGoogleAPIKey:  SeverityHigh,
+	TypeStripeKey:     SeverityCritical,
+	TypeSlackWebhook:  SeverityHigh,
 }
 
 // CredentialFinding represents a detected credential or sensitive data leak.
@@ -87,18 +103,75 @@ func (f *CredentialFinding) Summary() map[string]interface{} {
 type patternDef struct {
 	re       *regexp.Regexp
 	credType CredentialType
+	// validate, when non-nil, must return true for the captured value to be
+	// reported. Used to suppress false positives on structured tokens.
+	validate func(string) bool
 }
 
 var patterns = []patternDef{
-	{regexp.MustCompile(`(?i)(?:password|passwd|pwd)\s*[=:]\s*([^\s&;"']{3,})`), TypePassword},
-	{regexp.MustCompile(`(?i)Authorization:\s*Bearer\s+([A-Za-z0-9\-._~+/]+=*)`), TypeBearerToken},
-	{regexp.MustCompile(`(?i)Authorization:\s*Basic\s+([A-Za-z0-9+/]+=*)`), TypeBasicAuth},
-	{regexp.MustCompile(`(?i)(?:api[_-]?key|apikey)\s*[=:]\s*([^\s&;"']{8,})`), TypeAPIKey},
-	{regexp.MustCompile(`(?i)(?:Set-Cookie|Cookie):\s*(?:session|sid|token|auth)\s*=\s*([^\s;]{8,})`), TypeCookieSession},
-	{regexp.MustCompile(`(?i)(AKIA[0-9A-Z]{16})`), TypeAWSKey},
-	{regexp.MustCompile(`(?i)-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----`), TypePrivateKey},
-	{regexp.MustCompile(`(?i)(?:postgres|mysql|mongodb)://\S+:\S+@\S+`), TypeDatabaseURI},
-	{regexp.MustCompile(`(?i)(?:secret|token|access_token)\s*[=:]\s*([^\s&;"']{8,})`), TypeGenericSecret},
+	{re: regexp.MustCompile(`(?i)(?:password|passwd|pwd)\s*[=:]\s*([^\s&;"']{3,})`), credType: TypePassword},
+	{re: regexp.MustCompile(`(?i)Authorization:\s*Bearer\s+([A-Za-z0-9\-._~+/]+=*)`), credType: TypeBearerToken},
+	{re: regexp.MustCompile(`(?i)Authorization:\s*Basic\s+([A-Za-z0-9+/]+=*)`), credType: TypeBasicAuth},
+	{re: regexp.MustCompile(`(?i)(?:api[_-]?key|apikey)\s*[=:]\s*([^\s&;"']{8,})`), credType: TypeAPIKey},
+	{re: regexp.MustCompile(`(?i)(?:Set-Cookie|Cookie):\s*(?:session|sid|token|auth)\s*=\s*([^\s;]{8,})`), credType: TypeCookieSession},
+	{re: regexp.MustCompile(`(AKIA[0-9A-Z]{16})`), credType: TypeAWSKey, validate: validAWSKey},
+	{re: regexp.MustCompile(`(?i)-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|DSA\s+)?PRIVATE\s+KEY-----`), credType: TypePrivateKey},
+	{re: regexp.MustCompile(`(?i)(?:postgres|mysql|mongodb)://\S+:\S+@\S+`), credType: TypeDatabaseURI},
+	// High-precision provider/token formats (low false-positive rate).
+	{re: regexp.MustCompile(`(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})`), credType: TypeJWT, validate: validJWT},
+	{re: regexp.MustCompile(`(NTLMSSP\x00)`), credType: TypeNTLM},
+	{re: regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9]{36})`), credType: TypeGitHubToken},
+	{re: regexp.MustCompile(`(xox[baprs]-[A-Za-z0-9-]{10,48})`), credType: TypeSlackToken},
+	{re: regexp.MustCompile(`(AIza[0-9A-Za-z_-]{35})`), credType: TypeGoogleAPIKey},
+	{re: regexp.MustCompile(`(sk_live_[0-9a-zA-Z]{24})`), credType: TypeStripeKey},
+	{re: regexp.MustCompile(`(https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,})`), credType: TypeSlackWebhook},
+	// Generic catch-all, gated by entropy to reduce noise.
+	{re: regexp.MustCompile(`(?i)(?:secret|token|access_token)\s*[=:]\s*([^\s&;"']{8,})`), credType: TypeGenericSecret, validate: highEntropy},
+}
+
+// validAWSKey checks the AKIA-prefixed access key id structure (20 chars total).
+func validAWSKey(s string) bool {
+	return len(s) == 20 && strings.HasPrefix(s, "AKIA")
+}
+
+// validJWT checks the token decodes as three base64url segments with a JSON
+// header beginning "{" after decoding the first segment.
+func validJWT(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	hdr, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil || len(hdr) == 0 || hdr[0] != '{' {
+		return false
+	}
+	return strings.Contains(string(hdr), "alg")
+}
+
+// highEntropy gates the generic secret pattern: the captured value must look
+// random enough (Shannon entropy >= 3.0 bits/char) to be a real secret.
+func highEntropy(s string) bool {
+	return shannonEntropy(s) >= 3.0
+}
+
+func shannonEntropy(s string) float64 {
+	if s == "" {
+		return 0
+	}
+	var freq [256]int
+	for i := 0; i < len(s); i++ {
+		freq[s[i]]++
+	}
+	n := float64(len(s))
+	ent := 0.0
+	for _, c := range freq {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) / n
+		ent -= p * math.Log2(p)
+	}
+	return ent
 }
 
 // Redact redacts a string, keeping only the first `keep` characters.
@@ -141,6 +214,11 @@ func (d *CredentialDetector) ScanPayload(payload []byte) []*CredentialFinding {
 				matchedStr = text[loc[2]:loc[3]]
 			} else {
 				matchedStr = text[loc[0]:loc[1]]
+			}
+
+			// Apply per-pattern validation before redaction.
+			if p.validate != nil && !p.validate(matchedStr) {
+				continue
 			}
 
 			if d.RedactEnabled {

@@ -18,10 +18,12 @@ Lamprey is a high-performance network analysis engine and IDS written in pure Go
 - Streaming loader (`StreamPackets`) keeps memory bounded on large captures.
 - Live capture via raw AF_PACKET socket on Linux (pure Go, build-tagged).
 
-### 2. Signature Engine (`pkg/detector`)
-- Multi-pattern regex matching for sensitive data (API keys, passwords, private keys).
+### 2. Signature Engine (`pkg/detector` + `pkg/scanner`)
+- `detector`: regex matching for sensitive data (API keys, passwords, private keys,
+  JWTs, NTLM, provider tokens) with validators and entropy gating to cut false positives.
+- `scanner`: Aho-Corasick multi-pattern IDS engine matching all signatures in a single
+  linear pass; rules from YAML/JSON files or a Suricata-subset importer.
 - Redaction logic for safe reporting.
-- High-performance scanning of raw payload bytes.
 
 ### 3. Protocol Dissector (`pkg/dissector`)
 - Port-based identification with confidence scoring.
