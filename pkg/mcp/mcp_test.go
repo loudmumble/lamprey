@@ -70,14 +70,17 @@ func writeTempPcap(t *testing.T, packets ...[]byte) string {
 
 func TestListTools(t *testing.T) {
 	tools := ListTools()
-	if len(tools) != 4 {
-		t.Fatalf("expected 4 tools, got %d", len(tools))
+	if len(tools) != 8 {
+		t.Fatalf("expected 8 tools, got %d", len(tools))
 	}
 	names := make(map[string]bool)
 	for _, tool := range tools {
 		names[tool.Name] = true
 	}
-	expected := []string{"lamprey_analyze", "lamprey_credentials", "lamprey_hosts", "lamprey_report"}
+	expected := []string{
+		"lamprey_analyze", "lamprey_credentials", "lamprey_hosts", "lamprey_report",
+		"lamprey_dns", "lamprey_tls", "lamprey_scan", "lamprey_flows",
+	}
 	for _, name := range expected {
 		if !names[name] {
 			t.Errorf("missing tool: %s", name)

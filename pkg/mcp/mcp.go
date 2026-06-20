@@ -30,6 +30,10 @@ func ListTools() []ToolDef {
 		{Name: "lamprey_credentials", Description: "Scan a PCAP file specifically for credential leaks (passwords, tokens, API keys)."},
 		{Name: "lamprey_hosts", Description: "Discover and profile hosts from a PCAP file, including OS hints, open ports, and services."},
 		{Name: "lamprey_report", Description: "Generate a formatted report from a PCAP file in JSON, Markdown, CSV, or YAML format."},
+		{Name: "lamprey_dns", Description: "Parse DNS from a PCAP file and flag tunneling and DGA domains."},
+		{Name: "lamprey_tls", Description: "Extract TLS handshake metadata (SNI, ALPN, versions) and JA3/JA4 fingerprints from a PCAP file."},
+		{Name: "lamprey_scan", Description: "Run the IDS signature engine over a PCAP file (built-in rules plus an optional rules file)."},
+		{Name: "lamprey_flows", Description: "Build bidirectional flow/conversation records (bytes, packets, duration) from a PCAP file."},
 	}
 }
 
@@ -44,6 +48,14 @@ func CallTool(name string, arguments map[string]interface{}) (string, error) {
 		return runHosts(arguments)
 	case "lamprey_report":
 		return runAnalyze(arguments) // report is the same as analyze with format option
+	case "lamprey_dns":
+		return runDNS(arguments)
+	case "lamprey_tls":
+		return runTLS(arguments)
+	case "lamprey_scan":
+		return runScan(arguments)
+	case "lamprey_flows":
+		return runFlows(arguments)
 	default:
 		return "", fmt.Errorf("unknown tool: %s", name)
 	}

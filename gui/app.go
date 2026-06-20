@@ -3,20 +3,39 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
+	"os"
+	"strings"
+	"sync"
+
 	"github.com/loudmumble/lamprey/pkg/anomaly"
 	"github.com/loudmumble/lamprey/pkg/capture"
 	"github.com/loudmumble/lamprey/pkg/config"
 	"github.com/loudmumble/lamprey/pkg/detector"
 	"github.com/loudmumble/lamprey/pkg/dissector"
+	"github.com/loudmumble/lamprey/pkg/dns"
+	"github.com/loudmumble/lamprey/pkg/flow"
+	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/reporter"
 	"github.com/loudmumble/lamprey/pkg/scanner"
 	"github.com/loudmumble/lamprey/pkg/target"
-	"net"
-	"os"
-	"sync"
+	"github.com/loudmumble/lamprey/pkg/tls"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
+
+// guiTLSFingerprint is a reportable TLS observation for the GUI.
+type guiTLSFingerprint struct {
+	src, dst, sni, ja3, ja4 string
+	alpn                    []string
+}
+
+func (f guiTLSFingerprint) Summary() map[string]interface{} {
+	return map[string]interface{}{
+		"src_ip": f.src, "dst_ip": f.dst, "sni": f.sni,
+		"ja3": f.ja3, "ja4": f.ja4, "alpn": strings.Join(f.alpn, ","),
+	}
+}
 
 // App struct
 type App struct {
@@ -31,7 +50,7 @@ type App struct {
 func NewApp() *App {
 	return &App{
 		capture: capture.NewPacketCapture(),
-		scanner: scanner.NewScanner(),
+		scanner: scanner.NewScanner().WithDefaults(),
 	}
 }
 
@@ -87,6 +106,61 @@ func (a *App) AnalyzePCAP(path string) (map[string]interface{}, error) {
 		hostItems = append(hostItems, h)
 	}
 
+	// Reassemble streams once for stream-based detection.
+	re := reassembly.New()
+	re.AddMany(packets)
+	streams := re.Streams()
+
+	// DNS tunneling/DGA
+	dnsDet := dns.NewDetector()
+	var dnsItems []reporter.SummaryItem
+	for _, p := range packets {
+		src, dst, ok := p.L4Ports()
+		if !ok || (src != 53 && dst != 53) || len(p.Payload) == 0 {
+			continue
+		}
+		payload := p.Payload
+		if p.TCP != nil && len(payload) > 2 {
+			payload = payload[2:]
+		}
+		if msg, err := dns.Parse(payload); err == nil {
+			for _, f := range dnsDet.Inspect(msg) {
+				dnsItems = append(dnsItems, f)
+			}
+		}
+	}
+
+	// TLS fingerprints
+	var tlsItems []reporter.SummaryItem
+	for _, s := range streams {
+		if tls.IsHandshake(s.Data) {
+			if ch, err := tls.ParseClientHello(s.Data); err == nil {
+				tlsItems = append(tlsItems, guiTLSFingerprint{
+					src: s.SrcIP, dst: s.DstIP, sni: ch.SNI,
+					ja3: ch.JA3(), ja4: ch.JA4(), alpn: ch.ALPN,
+				})
+			}
+		}
+	}
+
+	// IDS signature matches (built-in ruleset)
+	var idsItems []reporter.SummaryItem
+	for _, s := range streams {
+		for _, f := range a.scanner.ScanPayload(s.Data) {
+			f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+			ff := f
+			idsItems = append(idsItems, &ff)
+		}
+	}
+
+	// Flows
+	tr := flow.NewTracker()
+	tr.AddMany(packets)
+	var flowItems []reporter.SummaryItem
+	for _, f := range tr.Flows() {
+		flowItems = append(flowItems, f)
+	}
+
 	// Build report
 	rep := reporter.NewTrafficReporter(config.FormatJSON)
 	duration := 0.0
@@ -98,6 +172,10 @@ func (a *App) AnalyzePCAP(path string) (map[string]interface{}, error) {
 		Dissections: dissections,
 		Credentials: credItems,
 		Anomalies:   anomalyItems,
+		DNSThreats:  dnsItems,
+		TLSInfo:     tlsItems,
+		Signatures:  idsItems,
+		Flows:       flowItems,
 		Hosts:       hostItems,
 		PacketCount: len(packets),
 		Duration:    duration,

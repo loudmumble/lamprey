@@ -305,7 +305,15 @@ the earlier finding that the map-based automaton was slower for few patterns.
 
 ---
 
-## Phase 6 — Surfaces (MCP / GUI)
+## Phase 6 — Surfaces (MCP / GUI) — ✅ COMPLETE (2026-06-20)
+
+**Status:** implemented and verified end-to-end. MCP server gained four tools —
+`lamprey_dns`, `lamprey_tls`, `lamprey_scan`, `lamprey_flows` — verified through
+the real `serve` stdio JSON-RPC (tools/list returns 8; tools/call runs them). GUI
+backend upgraded: the live engine now loads the built-in IDS ruleset, and
+`AnalyzePCAP` returns DNS-threat, TLS-fingerprint, IDS-match, and flow sections in
+addition to the originals. Root suite 267 tests green; GUI module builds and tests
+green; all cross-compile targets CGO-free.
 
 ### 6.1 MCP expansion
 - **What:** New tools — `lamprey_flows`, `lamprey_dns`, `lamprey_tls`, `lamprey_scan` —

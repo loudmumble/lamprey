@@ -30,7 +30,7 @@ Real-time network traffic analysis and IDS. Sniffs live interfaces or parses PCA
 ```bash
 make build-local    # Build for current platform → build/lamprey
 make build          # Cross-compile (linux/amd64, darwin/amd64, windows/amd64)
-make test           # Run all tests (264 tests)
+make test           # Run all tests (267 tests)
 make test-short     # Short output test run
 ./install.sh        # Auto-detect OS, build only
 ./install.sh --install  # Build + copy to /usr/local/bin/
@@ -86,11 +86,11 @@ lamprey serve                              # MCP server (stdio transport)
 ```
 
 ## MCP Tools
-`lamprey_analyze`, `lamprey_credentials`, `lamprey_hosts`, `lamprey_report` — all require `pcap_file` parameter.
+`lamprey_analyze`, `lamprey_credentials`, `lamprey_hosts`, `lamprey_report`, `lamprey_dns`, `lamprey_tls`, `lamprey_scan`, `lamprey_flows` — all require `pcap_file` (`lamprey_scan` also accepts `rules_file`).
 
 ## Hard Rules
 - GitLab only — no GitHub
 - No libpcap dependency in PCAP analysis path — pure-Go parser only
-- All tests must stay green (264 and growing) — `make test` before committing
+- All tests must stay green (267 and growing) — `make test` before committing
 - `CGO_ENABLED=0` for all builds
 - WebSocket server binds to `127.0.0.1` by default — non-localhost requires explicit `--host` flag
