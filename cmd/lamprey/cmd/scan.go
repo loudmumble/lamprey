@@ -13,6 +13,7 @@ import (
 
 var (
 	scanRulesFile string
+	scanSuricata  string
 	scanNoDefault bool
 )
 
@@ -56,12 +57,37 @@ var scanCmd = &cobra.Command{
 		streams := re.Streams()
 
 		items := collectIDS(sc, packets, streams)
-		fmt.Fprintf(w, "Scanned %d packets with %d signatures: %d match(es)\n", len(packets), sc.Count(), len(items))
 
 		out := make([]map[string]interface{}, 0, len(items))
 		for _, it := range items {
 			out = append(out, it.Summary())
 		}
+
+		// Advanced Suricata rules (multi-content/pcre/flowbits) over streams.
+		advHits := 0
+		if scanSuricata != "" {
+			rd, err := os.ReadFile(scanSuricata)
+			if err != nil {
+				return fmt.Errorf("read suricata rules: %w", err)
+			}
+			eng := scanner.NewRuleEngine()
+			nr, err := eng.LoadSuricataRulesFull(rd)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "Loaded %d advanced rule(s) from %s\n", nr, scanSuricata)
+			for _, s := range streams {
+				for _, h := range eng.Scan(s.Data, s.FlowKey()) {
+					advHits++
+					out = append(out, map[string]interface{}{
+						"signature": h.Name, "sid": h.SID, "severity": h.Severity,
+						"offset": h.Offset, "src_ip": s.SrcIP, "dst_ip": s.DstIP, "engine": "advanced",
+					})
+				}
+			}
+		}
+
+		fmt.Fprintf(w, "Scanned %d packets with %d signatures: %d match(es)\n", len(packets), sc.Count(), len(items)+advHits)
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		return enc.Encode(out)
@@ -70,6 +96,7 @@ var scanCmd = &cobra.Command{
 
 func init() {
 	scanCmd.Flags().StringVar(&scanRulesFile, "rules", "", "IDS rules file (.yaml/.json/.rules)")
+	scanCmd.Flags().StringVar(&scanSuricata, "suricata", "", "Advanced Suricata rules file (multi-content/pcre/flowbits)")
 	scanCmd.Flags().BoolVar(&scanNoDefault, "no-default-rules", false, "Disable built-in signatures")
 	rootCmd.AddCommand(scanCmd)
 }
