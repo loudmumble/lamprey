@@ -42,6 +42,7 @@ var errMalformed = errors.New("tls: malformed handshake")
 // ClientHello holds parsed ClientHello fields relevant to fingerprinting.
 type ClientHello struct {
 	LegacyVersion     int      `json:"legacy_version"`
+	Random            []byte   `json:"-"`
 	SNI               string   `json:"sni,omitempty"`
 	ALPN              []string `json:"alpn,omitempty"`
 	CipherSuites      []int    `json:"cipher_suites"`
@@ -54,9 +55,18 @@ type ClientHello struct {
 
 // ServerHello holds parsed ServerHello fields.
 type ServerHello struct {
-	LegacyVersion   int `json:"legacy_version"`
-	SelectedCipher  int `json:"selected_cipher"`
-	SelectedVersion int `json:"selected_version,omitempty"` // from supported_versions if present
+	LegacyVersion   int    `json:"legacy_version"`
+	Random          []byte `json:"-"`
+	SelectedCipher  int    `json:"selected_cipher"`
+	SelectedVersion int    `json:"selected_version,omitempty"` // from supported_versions if present
+}
+
+// NegotiatedVersion returns the effective TLS version (supported_versions wins).
+func (sh *ServerHello) NegotiatedVersion() int {
+	if sh.SelectedVersion != 0 {
+		return sh.SelectedVersion
+	}
+	return sh.LegacyVersion
 }
 
 // IsHandshake reports whether b begins with a TLS handshake record.
@@ -162,9 +172,11 @@ func ParseClientHello(data []byte) (*ClientHello, error) {
 	if ch.LegacyVersion, err = c.u16(); err != nil {
 		return nil, err
 	}
-	if _, err = c.bytes(32); err != nil { // random
+	rnd, err := c.bytes(32) // random
+	if err != nil {
 		return nil, err
 	}
+	ch.Random = append([]byte(nil), rnd...)
 	sidLen, err := c.u8()
 	if err != nil {
 		return nil, err
@@ -386,9 +398,11 @@ func ParseServerHello(data []byte) (*ServerHello, error) {
 	if sh.LegacyVersion, err = c.u16(); err != nil {
 		return nil, err
 	}
-	if _, err = c.bytes(32); err != nil {
+	rnd, err := c.bytes(32)
+	if err != nil {
 		return nil, err
 	}
+	sh.Random = append([]byte(nil), rnd...)
 	sidLen, err := c.u8()
 	if err != nil {
 		return nil, err
@@ -398,6 +412,33 @@ func ParseServerHello(data []byte) (*ServerHello, error) {
 	}
 	if sh.SelectedCipher, err = c.u16(); err != nil {
 		return nil, err
+	}
+	if _, err = c.u8(); err != nil { // compression method
+		return sh, nil
+	}
+	// Extensions: look for supported_versions (TLS 1.3 negotiation).
+	extTotal, err := c.u16()
+	if err != nil {
+		return sh, nil
+	}
+	extRaw, err := c.bytes(extTotal)
+	if err != nil {
+		extRaw = c.b[c.pos:]
+	}
+	ec := &cursor{b: extRaw}
+	for ec.pos+4 <= len(ec.b) {
+		etype, e1 := ec.u16()
+		elen, e2 := ec.u16()
+		if e1 != nil || e2 != nil {
+			break
+		}
+		edata, e3 := ec.bytes(elen)
+		if e3 != nil {
+			break
+		}
+		if etype == extSupportedVersions && len(edata) >= 2 {
+			sh.SelectedVersion = int(edata[0])<<8 | int(edata[1])
+		}
 	}
 	return sh, nil
 }
