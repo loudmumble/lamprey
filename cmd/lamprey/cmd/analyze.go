@@ -11,6 +11,7 @@ import (
 	"github.com/loudmumble/lamprey/pkg/config"
 	"github.com/loudmumble/lamprey/pkg/detector"
 	"github.com/loudmumble/lamprey/pkg/dissector"
+	"github.com/loudmumble/lamprey/pkg/filter"
 	"github.com/loudmumble/lamprey/pkg/geoip"
 	"github.com/loudmumble/lamprey/pkg/ioc"
 	"github.com/loudmumble/lamprey/pkg/reassembly"
@@ -39,7 +40,18 @@ var (
 	analyzeCarveDir     string
 	analyzeSaveFile     string
 	analyzeWorkers      int
+	analyzeHTTP         bool
+	analyzeRollups      bool
+	analyzeFilter       string
+	analyzeLimit        int
+	analyzeOutput       string
+	analyzeFailOn       string
+	analyzeConfig       string
+	analyzeThreshold    float64
 )
+
+// severityRank orders severities for --fail-on comparisons.
+var severityRank = map[string]int{"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 var analyzeCmd = &cobra.Command{
 	Use:   "analyze PCAP_FILE",
@@ -50,6 +62,23 @@ var analyzeCmd = &cobra.Command{
 		ew := cmd.ErrOrStderr() // status/diagnostics; keeps stdout clean for json/sarif/csv
 		pcapPath := args[0]
 
+		// Optional config file seeds defaults for flags not explicitly set.
+		if analyzeConfig != "" {
+			cfg, err := config.LoadConfig(analyzeConfig)
+			if err != nil {
+				return err
+			}
+			if !cmd.Flags().Changed("format") && cfg.OutputFormat != "" {
+				analyzeFormat = string(cfg.OutputFormat)
+			}
+			if !cmd.Flags().Changed("credentials") {
+				analyzeCredentials = cfg.CredentialScan
+			}
+			if !cmd.Flags().Changed("threshold") && cfg.AnomalyThreshold > 0 {
+				analyzeThreshold = cfg.AnomalyThreshold
+			}
+		}
+
 		data, err := os.ReadFile(pcapPath)
 		if err != nil {
 			return fmt.Errorf("read PCAP: %w", err)
@@ -59,6 +88,24 @@ var analyzeCmd = &cobra.Command{
 		packets, err := cap.LoadPcapBytes(data)
 		if err != nil {
 			return fmt.Errorf("parse PCAP: %w", err)
+		}
+
+		// Optional capture filter and packet limit.
+		if analyzeFilter != "" {
+			flt, err := filter.Compile(analyzeFilter)
+			if err != nil {
+				return err
+			}
+			kept := packets[:0]
+			for _, p := range packets {
+				if flt.Match(p) {
+					kept = append(kept, p)
+				}
+			}
+			packets = kept
+		}
+		if analyzeLimit > 0 && len(packets) > analyzeLimit {
+			packets = packets[:analyzeLimit]
 		}
 
 		fmt.Fprintf(ew, "Loaded %d packets from %s\n", len(packets), pcapPath)
@@ -115,7 +162,7 @@ var analyzeCmd = &cobra.Command{
 		// Anomaly detection
 		var anomalyItems []reporter.SummaryItem
 		if analyzeAnomalies {
-			ad := anomaly.NewAnomalyDetector(2.0)
+			ad := anomaly.NewAnomalyDetector(analyzeThreshold)
 			findings := ad.AnalyzeMany(packets)
 			for _, a := range findings {
 				anomalyItems = append(anomalyItems, a)
@@ -136,18 +183,33 @@ var analyzeCmd = &cobra.Command{
 
 		// IDS signature scanning
 		var idsItems []reporter.SummaryItem
+		var idsScanner *scanner.Scanner
 		if analyzeIDS {
-			sc := scanner.NewScanner().WithDefaults()
-			if analyzeRulesFile != "" {
-				rulesData, err := os.ReadFile(analyzeRulesFile)
-				if err != nil {
-					return fmt.Errorf("read rules file: %w", err)
-				}
-				if _, err := loadRulesByExt(sc, analyzeRulesFile, rulesData); err != nil {
-					return err
-				}
+			sc, err := buildIDSScanner(analyzeRulesFile)
+			if err != nil {
+				return err
 			}
+			idsScanner = sc
 			idsItems = collectIDS(sc, packets, streams)
+		}
+
+		// TLS certificate inspection (server->client streams)
+		var tlsCertItems []reporter.SummaryItem
+		if analyzeTLS {
+			tlsCertItems = collectTLSCerts(streams)
+		}
+
+		// HTTP transactions + recall scanning of de-chunked/decompressed bodies
+		var httpItems []reporter.SummaryItem
+		if analyzeHTTP && len(streams) > 0 {
+			var det2 *detector.CredentialDetector
+			if analyzeCredentials {
+				det2 = detector.NewCredentialDetector(true)
+			}
+			txns, hcreds, hids := collectHTTP(streams, det2, idsScanner)
+			httpItems = txns
+			credItems = append(credItems, hcreds...)
+			idsItems = append(idsItems, hids...)
 		}
 
 		// Flow / conversation accounting
@@ -176,11 +238,17 @@ var analyzeCmd = &cobra.Command{
 				return fmt.Errorf("read GeoIP file: %w", err)
 			}
 			geoDB = geoip.New()
-			if _, err := geoDB.LoadCSV(geoData); err != nil {
+			if err := geoDB.Load(geoData); err != nil { // auto-detects .mmdb vs CSV
 				return err
 			}
 		}
 		enrichItems := collectEnrichment(packets, geoDB)
+
+		// Top-N rollups
+		var rollupItems []reporter.SummaryItem
+		if analyzeRollups {
+			rollupItems = collectRollups(packets, dissections)
+		}
 
 		// Target identification
 		ti := target.NewTargetIdentifier()
@@ -209,11 +277,22 @@ var analyzeCmd = &cobra.Command{
 			Flows:       flowItems,
 			IOCMatches:  iocItems,
 			Enrichment:  enrichItems,
+			HTTPTxns:    httpItems,
+			TLSCerts:    tlsCertItems,
+			Rollups:     rollupItems,
 			Hosts:       hostItems,
 			PacketCount: len(packets),
 			Duration:    duration,
 		})
-		fmt.Fprintln(w, rep.Render(report))
+		rendered := rep.Render(report)
+		if analyzeOutput != "" {
+			if err := os.WriteFile(analyzeOutput, []byte(rendered+"\n"), 0o644); err != nil {
+				return fmt.Errorf("write output: %w", err)
+			}
+			fmt.Fprintf(ew, "Wrote report to %s\n", analyzeOutput)
+		} else {
+			fmt.Fprintln(w, rendered)
+		}
 
 		// Optional: emit findings as alerts (file and/or webhook).
 		events := alertsFromReport(report)
@@ -260,8 +339,50 @@ var analyzeCmd = &cobra.Command{
 			}
 			fmt.Fprintf(ew, "Saved session record to %s\n", analyzeSaveFile)
 		}
+
+		// Optional: non-zero exit if any finding meets/exceeds a severity (CI gate).
+		if analyzeFailOn != "" {
+			threshold, ok := severityRank[strings.ToLower(analyzeFailOn)]
+			if !ok {
+				return fmt.Errorf("invalid --fail-on severity %q (use info|low|medium|high|critical)", analyzeFailOn)
+			}
+			if count := countAtOrAbove(report, threshold); count > 0 {
+				return fmt.Errorf("%d finding(s) at or above severity %q", count, analyzeFailOn)
+			}
+		}
 		return nil
 	},
+}
+
+// countAtOrAbove counts report findings whose severity rank >= threshold.
+func countAtOrAbove(report *reporter.TrafficReport, threshold int) int {
+	count := 0
+	for _, s := range report.Sections {
+		for _, row := range s.Data {
+			if sev, ok := row["severity"].(string); ok {
+				if r, ok := severityRank[strings.ToLower(sev)]; ok && r >= threshold {
+					count++
+				}
+			}
+		}
+	}
+	return count
+}
+
+// buildIDSScanner returns a scanner with built-in signatures plus any rules
+// from rulesFile (parser chosen by extension).
+func buildIDSScanner(rulesFile string) (*scanner.Scanner, error) {
+	sc := scanner.NewScanner().WithDefaults()
+	if rulesFile != "" {
+		data, err := os.ReadFile(rulesFile)
+		if err != nil {
+			return nil, fmt.Errorf("read rules file: %w", err)
+		}
+		if _, err := loadRulesByExt(sc, rulesFile, data); err != nil {
+			return nil, err
+		}
+	}
+	return sc, nil
 }
 
 // loadRulesByExt loads IDS rules into sc, choosing the parser by file extension:
@@ -295,5 +416,15 @@ func init() {
 	analyzeCmd.Flags().StringVar(&analyzeCarveDir, "carve", "", "Extract HTTP artifacts into this directory (opt-in)")
 	analyzeCmd.Flags().StringVar(&analyzeSaveFile, "save", "", "Append a session record to a JSONL store")
 	analyzeCmd.Flags().IntVar(&analyzeWorkers, "workers", 1, "Concurrent dissection workers (>1 enables the parallel pipeline)")
+	analyzeCmd.Flags().BoolVar(&analyzeHTTP, "http", true, "Extract HTTP transactions and scan decoded (chunked/gzip) bodies")
+	analyzeCmd.Flags().BoolVar(&analyzeRollups, "rollups", true, "Include top-N talkers/ports/protocols summary")
+	analyzeCmd.Flags().StringVar(&analyzeFilter, "filter", "", "Pre-filter packets (e.g. \"tcp and port 443\")")
+	analyzeCmd.Flags().IntVar(&analyzeLimit, "limit", 0, "Analyze only the first N packets (0 = all)")
+	analyzeCmd.Flags().StringVarP(&analyzeOutput, "output", "o", "", "Write the report to a file instead of stdout")
+	analyzeCmd.Flags().StringVar(&analyzeFailOn, "fail-on", "", "Exit non-zero if any finding is >= this severity (info|low|medium|high|critical)")
+	analyzeCmd.Flags().StringVar(&analyzeConfig, "config", "", "YAML config file seeding defaults for unset flags")
+	analyzeCmd.Flags().Float64Var(&analyzeThreshold, "threshold", 2.0, "Anomaly detection standard-deviation threshold")
+	// Don't dump usage when --fail-on intentionally returns a non-zero gate error.
+	analyzeCmd.SilenceUsage = true
 	rootCmd.AddCommand(analyzeCmd)
 }

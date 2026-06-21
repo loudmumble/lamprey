@@ -28,17 +28,42 @@ type rng struct {
 	loc   Location
 }
 
-// DB holds geolocation ranges sorted by start address.
+// DB holds geolocation ranges sorted by start address, or wraps a MaxMind DB.
 type DB struct {
 	ranges []rng
 	sorted bool
+	mmdb   *MMDB
 }
 
 // New creates an empty DB.
 func New() *DB { return &DB{} }
 
-// Count returns the number of loaded ranges.
-func (db *DB) Count() int { return len(db.ranges) }
+// Count returns the number of loaded entries (MMDB nodes or CSV ranges).
+func (db *DB) Count() int {
+	if db.mmdb != nil {
+		return int(db.mmdb.nodeCount)
+	}
+	return len(db.ranges)
+}
+
+// LoadMMDB parses a MaxMind DB image and uses it for lookups.
+func (db *DB) LoadMMDB(raw []byte) error {
+	m, err := OpenMMDB(raw)
+	if err != nil {
+		return err
+	}
+	db.mmdb = m
+	return nil
+}
+
+// Load auto-detects the database format (MaxMind .mmdb vs CSV) and loads it.
+func (db *DB) Load(raw []byte) error {
+	if bytes.Contains(raw, metadataMarker) {
+		return db.LoadMMDB(raw)
+	}
+	_, err := db.LoadCSV(raw)
+	return err
+}
 
 func to16(ip net.IP) ([16]byte, bool) {
 	var a [16]byte
@@ -117,6 +142,9 @@ func cidrBounds(ipnet *net.IPNet) ([16]byte, [16]byte) {
 
 // Lookup returns the location for an IP address string.
 func (db *DB) Lookup(ipStr string) (Location, bool) {
+	if db.mmdb != nil {
+		return db.mmdb.Lookup(ipStr)
+	}
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
 		return Location{}, false

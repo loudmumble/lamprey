@@ -30,6 +30,10 @@ type Message struct {
 	Version string
 	Headers map[string]string
 	Body    []byte
+	// Decoded is true when the body was de-chunked and/or decompressed (i.e.
+	// differs from the raw wire bytes), so scanning it gains coverage a raw
+	// stream scan would miss.
+	Decoded bool
 }
 
 // Header returns a header value (case-insensitive), or "".
@@ -126,11 +130,15 @@ func parseOne(r *bufio.Reader) (*Message, bool) {
 	}
 
 	// Body
+	chunked := strings.EqualFold(m.Header("transfer-encoding"), "chunked")
 	body, ok := readBody(r, m)
 	if !ok {
 		return m, false
 	}
-	m.Body = decodeContentEncoding(m.Header("content-encoding"), body)
+	enc := strings.ToLower(strings.TrimSpace(m.Header("content-encoding")))
+	decoded := decodeContentEncoding(enc, body)
+	m.Body = decoded
+	m.Decoded = chunked || ((enc == "gzip" || enc == "deflate") && len(decoded) > 0)
 	return m, true
 }
 

@@ -4,13 +4,17 @@ import (
 	"fmt"
 	"strings"
 
+	"sort"
+
 	"github.com/loudmumble/lamprey/pkg/alert"
 	"github.com/loudmumble/lamprey/pkg/capture"
 	"github.com/loudmumble/lamprey/pkg/carve"
+	"github.com/loudmumble/lamprey/pkg/detector"
 	"github.com/loudmumble/lamprey/pkg/dns"
 	"github.com/loudmumble/lamprey/pkg/fingerprint"
 	"github.com/loudmumble/lamprey/pkg/flow"
 	"github.com/loudmumble/lamprey/pkg/geoip"
+	"github.com/loudmumble/lamprey/pkg/httpx"
 	"github.com/loudmumble/lamprey/pkg/ioc"
 	"github.com/loudmumble/lamprey/pkg/oui"
 	"github.com/loudmumble/lamprey/pkg/reassembly"
@@ -213,6 +217,12 @@ func collectIOC(db *ioc.DB, packets []*capture.ParsedPacket) []reporter.SummaryI
 						add(m)
 					}
 				}
+				// Match IPs the query resolved to (passive-DNS IOC).
+				for _, ip := range msg.ResolvedIPs() {
+					if m, ok := db.MatchIP(ip); ok {
+						add(m)
+					}
+				}
 			}
 		}
 	}
@@ -221,12 +231,12 @@ func collectIOC(db *ioc.DB, packets []*capture.ParsedPacket) []reporter.SummaryI
 
 // hostEnrichment is a reportable per-host enrichment row.
 type hostEnrichment struct {
-	IP          string
-	MAC         string
-	Vendor      string
-	Country     string
-	ASN         string
-	OS          string
+	IP           string
+	MAC          string
+	Vendor       string
+	Country      string
+	ASN          string
+	OS           string
 	OSConfidence float64
 }
 
@@ -355,4 +365,145 @@ func carveFromStreams(streams []*reassembly.ReassembledStream, dir string) ([]st
 		all = append(all, carve.CarveHTTP(s.Data, 0)...)
 	}
 	return carve.WriteFiles(dir, all)
+}
+
+// httpTxn is a reportable HTTP transaction.
+type httpTxn struct{ m map[string]interface{} }
+
+func (h httpTxn) Summary() map[string]interface{} { return h.m }
+
+// collectHTTP parses HTTP from reassembled streams. It returns transaction rows
+// and, for bodies that were de-chunked/decompressed, extra credential and IDS
+// findings (recall the raw-stream scan would miss). det/sc may be nil to skip
+// the respective scan.
+func collectHTTP(streams []*reassembly.ReassembledStream, det *detector.CredentialDetector, sc *scanner.Scanner) (txns, creds, ids []reporter.SummaryItem) {
+	for _, s := range streams {
+		for _, m := range httpx.Parse(s.Data) {
+			txns = append(txns, httpTxn{m.Summary(s.SrcIP, s.DstIP)})
+			if !m.Decoded || len(m.Body) == 0 {
+				continue // raw-stream scan already covered un-encoded bodies
+			}
+			if det != nil {
+				for _, f := range det.ScanPayload(m.Body) {
+					f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+					creds = append(creds, f)
+				}
+			}
+			if sc != nil {
+				for _, f := range sc.ScanPayload(m.Body) {
+					f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+					ff := f
+					ids = append(ids, &ff)
+				}
+			}
+		}
+	}
+	return txns, creds, ids
+}
+
+// tlsCertInfo is a reportable certificate observation.
+type tlsCertInfo struct{ m map[string]interface{} }
+
+func (c tlsCertInfo) Summary() map[string]interface{} { return c.m }
+
+// collectTLSCerts parses TLS Certificate messages from streams and reports leaf
+// cert details plus any security warnings.
+func collectTLSCerts(streams []*reassembly.ReassembledStream) []reporter.SummaryItem {
+	var items []reporter.SummaryItem
+	for _, s := range streams {
+		if !tls.IsHandshake(s.Data) {
+			continue
+		}
+		info, err := tls.ParseCertificate(s.Data)
+		if err != nil {
+			continue
+		}
+		items = append(items, tlsCertInfo{map[string]interface{}{
+			"src_ip": s.SrcIP, "dst_ip": s.DstIP,
+			"subject": info.Subject, "issuer": info.Issuer,
+			"expired": info.Expired, "self_signed": info.SelfSigned,
+			"key_bits": info.PublicKeyBits, "warnings": strings.Join(info.Warnings, "; "),
+		}})
+	}
+	return items
+}
+
+// rollup is a top-N analytic row.
+type rollup struct{ m map[string]interface{} }
+
+func (r rollup) Summary() map[string]interface{} { return r.m }
+
+// collectRollups produces top-N summaries: talkers (by bytes), destination
+// ports, and protocols.
+func collectRollups(packets []*capture.ParsedPacket, dissections []map[string]interface{}) []reporter.SummaryItem {
+	bytesByIP := map[string]int{}
+	portCount := map[int]int{}
+	protoCount := map[string]int{}
+	for _, p := range packets {
+		if p.IP != nil {
+			bytesByIP[p.IP.SrcIP] += len(p.RawData)
+		}
+		if _, dp, ok := p.L4Ports(); ok {
+			portCount[dp]++
+		}
+	}
+	for _, d := range dissections {
+		if proto, ok := d["protocol"].(string); ok {
+			protoCount[proto]++
+		}
+	}
+	var items []reporter.SummaryItem
+	for _, kv := range topIntByString(bytesByIP, 5) {
+		items = append(items, rollup{map[string]interface{}{"metric": "top_talker", "key": kv.k, "value": kv.v}})
+	}
+	for _, kv := range topIntByInt(portCount, 5) {
+		items = append(items, rollup{map[string]interface{}{"metric": "top_dst_port", "key": kv.k, "value": kv.v}})
+	}
+	for _, kv := range topIntByString(protoCount, 5) {
+		items = append(items, rollup{map[string]interface{}{"metric": "top_protocol", "key": kv.k, "value": kv.v}})
+	}
+	return items
+}
+
+type skv struct {
+	k string
+	v int
+}
+type ikv struct {
+	k int
+	v int
+}
+
+func topIntByString(m map[string]int, n int) []skv {
+	s := make([]skv, 0, len(m))
+	for k, v := range m {
+		s = append(s, skv{k, v})
+	}
+	sort.Slice(s, func(i, j int) bool {
+		if s[i].v != s[j].v {
+			return s[i].v > s[j].v
+		}
+		return s[i].k < s[j].k
+	})
+	if len(s) > n {
+		s = s[:n]
+	}
+	return s
+}
+
+func topIntByInt(m map[int]int, n int) []ikv {
+	s := make([]ikv, 0, len(m))
+	for k, v := range m {
+		s = append(s, ikv{k, v})
+	}
+	sort.Slice(s, func(i, j int) bool {
+		if s[i].v != s[j].v {
+			return s[i].v > s[j].v
+		}
+		return s[i].k < s[j].k
+	})
+	if len(s) > n {
+		s = s[:n]
+	}
+	return s
 }

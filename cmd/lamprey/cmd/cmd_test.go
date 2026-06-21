@@ -338,3 +338,37 @@ func TestSubcommandExists(t *testing.T) {
 		}
 	}
 }
+
+func TestRulesValidate(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/r.yaml"
+	os.WriteFile(path, []byte("- name: t\n  content: evil\n  severity: high\n"), 0o644)
+	stdout, _, err := executeCmd("rules", "validate", path)
+	if err != nil {
+		t.Fatalf("validate errored: %v", err)
+	}
+	if !strings.Contains(stdout, "1 signature") {
+		t.Errorf("expected 1 signature, got: %s", stdout)
+	}
+}
+
+func TestRulesValidateBad(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/r.yaml"
+	os.WriteFile(path, []byte("- name: t\n  hex: \"zzzz\"\n"), 0o644)
+	if _, _, err := executeCmd("rules", "validate", path); err == nil {
+		t.Error("expected error for invalid hex rule")
+	}
+}
+
+func TestAnalyzeFailOn(t *testing.T) {
+	// test.pcap contains a critical basic_auth credential.
+	_, _, err := executeCmd("analyze", "../../../test.pcap", "--fail-on", "critical")
+	if err == nil {
+		t.Error("expected non-zero gate error for critical finding")
+	}
+	// With a threshold above any finding, it should pass.
+	if _, _, err := executeCmd("analyze", "../../../test.pcap", "--credentials=false", "--ids=false", "--anomalies=false", "--dns=false", "--fail-on", "critical"); err != nil {
+		t.Errorf("expected clean pass, got: %v", err)
+	}
+}

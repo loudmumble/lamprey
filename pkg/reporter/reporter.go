@@ -110,6 +110,9 @@ type BuildReportOpts struct {
 	Flows       []SummaryItem
 	IOCMatches  []SummaryItem
 	Enrichment  []SummaryItem
+	HTTPTxns    []SummaryItem
+	TLSCerts    []SummaryItem
+	Rollups     []SummaryItem
 	PacketCount int
 	Duration    float64
 }
@@ -169,6 +172,24 @@ func (r *TrafficReporter) BuildReport(opts BuildReportOpts) *TrafficReport {
 		report.AddSection(section)
 	}
 
+	if len(opts.TLSCerts) > 0 {
+		section := NewReportSection("TLS Certificates")
+		for _, c := range opts.TLSCerts {
+			section.Add(c.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d certificate(s) inspected", len(opts.TLSCerts))
+		report.AddSection(section)
+	}
+
+	if len(opts.HTTPTxns) > 0 {
+		section := NewReportSection("HTTP Transactions")
+		for _, h := range opts.HTTPTxns {
+			section.Add(h.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d HTTP message(s)", len(opts.HTTPTxns))
+		report.AddSection(section)
+	}
+
 	if len(opts.Signatures) > 0 {
 		section := NewReportSection("IDS Signature Matches")
 		for _, s := range opts.Signatures {
@@ -211,6 +232,15 @@ func (r *TrafficReporter) BuildReport(opts BuildReportOpts) *TrafficReport {
 			section.Add(h.Summary())
 		}
 		section.Summary = fmt.Sprintf("%d host(s) discovered", len(opts.Hosts))
+		report.AddSection(section)
+	}
+
+	if len(opts.Rollups) > 0 {
+		section := NewReportSection("Top-N Summary")
+		for _, r := range opts.Rollups {
+			section.Add(r.Summary())
+		}
+		section.Summary = "top talkers, destination ports, and protocols"
 		report.AddSection(section)
 	}
 
