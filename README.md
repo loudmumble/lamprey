@@ -16,6 +16,11 @@ Real-time network traffic analysis and Intrusion Detection System (IDS). Lamprey
 - **ICMP & ARP** -- parses both, with ARP-spoofing (IP↔MAC conflict) and ICMP echo-sweep detection.
 - **Enrichment** -- flows (bytes/packets/duration), MAC OUI vendor, p0f-style passive OS fingerprint, GeoIP/ASN (MaxMind `.mmdb` or CSV), and local IOC matching.
 - **Outputs & integration** -- JSON/table/CSV/YAML/SARIF/HTML reports, CEF/LEEF/syslog/JSONL alerts to file or webhook, `--fail-on` CI gate, and JSONL session persistence.
+- **TLS decryption** -- decrypts captured TLS 1.3 / 1.2 (AES-GCM) application data from an NSS key-log (`SSLKEYLOGFILE`); pure Go, no MITM (`lamprey tls-decrypt`).
+- **Active recon** -- concurrent TCP connect scanning, banner grabbing, and CIDR host discovery (`lamprey probe`).
+- **Advanced IDS rules** -- Suricata/Snort multi-content (offset/depth/distance/within), PCRE, and stateful flowbits (`scan --suricata`).
+- **ML anomaly detection** -- unsupervised Isolation Forest scoring per-flow features (`analyze --ml`).
+- **Kernel-side BPF filtering** -- common `sniff` filters compile to classic BPF attached in-kernel (SO_ATTACH_FILTER), no libpcap.
 - **Credential detection v2** -- passwords, API keys, private keys, JWTs, NTLM, and provider tokens (GitHub/Slack/Google/Stripe) with validators and entropy gating.
 - **Premium Wails GUI** -- Glassmorphism dashboard with real-time packet visualization and security alerts.
 - **PCAP & PCAPNG analysis** -- load and parse both classic `.pcap` (little/big-endian, microsecond and nanosecond) and `.pcapng` files with a pure-Go parser. Streaming loader keeps memory bounded on large captures.
@@ -312,6 +317,53 @@ Inspect and validate IDS signature rule files.
 lamprey rules validate myrules.yaml   # parse and report signature count / errors
 lamprey rules list                    # list built-in signatures
 lamprey rules list myrules.rules      # built-ins + a Suricata-subset file
+```
+
+`scan --suricata file.rules` runs the **advanced** rule engine (multiple contents with
+`offset`/`depth`/`distance`/`within`/`nocase`, `pcre`, and stateful `flowbits`).
+
+---
+
+### `lamprey probe`
+
+Active reconnaissance via TCP connect scanning — no raw sockets, no CGO, cross-platform. **Authorized use only.**
+
+```
+lamprey probe TARGET [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--ports string` | common set | Ports to scan, e.g. `"22,80,443,8000-8100"` |
+| `--banner` | `false` | Grab service banners from open ports |
+| `--discover` | `false` | Treat TARGET as a CIDR; list live hosts |
+| `--concurrency int` | `100` | Max concurrent connections |
+| `--timeout duration` | `2s` | Per-connection timeout |
+
+```bash
+lamprey probe 10.0.0.5 --ports 1-1024 --banner
+lamprey probe 192.168.1.0/24 --discover --ports 22,80,443
+```
+
+---
+
+### `lamprey tls-decrypt`
+
+Decrypt captured TLS application data using an NSS key-log (set `SSLKEYLOGFILE` when
+capturing). Pure Go (TLS 1.3 and TLS 1.2 AES-GCM); lawful inspection of your own traffic.
+
+```
+lamprey tls-decrypt PCAP_FILE --keylog keys.log
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--keylog string` | – | NSS key-log file (required) |
+| `--scan` | `true` | Scan decrypted data for credentials |
+
+```bash
+SSLKEYLOGFILE=keys.log curl https://example.com   # (capture separately)
+lamprey tls-decrypt capture.pcap --keylog keys.log
 ```
 
 ---

@@ -352,6 +352,30 @@ A follow-on set of high-value, in-scope additions (all pure-Go/stdlib, tested;
 
 ---
 
+## v2.2 — Advanced capabilities — ✅ COMPLETE (2026-06-20)
+
+Previously-deferred items, now built in pure Go (no CGO), each tested:
+
+1. **Active recon** (`pkg/probe`, `lamprey probe`): concurrent TCP-connect port
+   scanning, banner grabbing, and CIDR host discovery via the stdlib dialer.
+2. **TLS decryption** (`pkg/tlsdecrypt`, `lamprey tls-decrypt`): decrypts captured
+   TLS 1.3 and 1.2 AES-GCM application data from an NSS key-log (SSLKEYLOGFILE)
+   using stdlib `crypto/hkdf`+`crypto/cipher`. Verified by round-trip tests
+   against the real `crypto/tls` stack and end-to-end on a generated pcap.
+3. **Suricata/Snort rule parity** (`pkg/scanner` rule engine): multiple contents
+   with offset/depth/distance/within/nocase, PCRE, and stateful flowbits;
+   `lamprey scan --suricata`.
+4. **ML anomaly detection** (`pkg/mlanomaly`): a pure-Go Isolation Forest scoring
+   per-flow feature vectors; `analyze --ml`.
+5. **In-kernel BPF capture** (`pkg/filter.CompileBPF` + `capture.StartLiveCaptureCtxBPF`):
+   compiles common filters to classic BPF and attaches them to the AF_PACKET
+   socket (SO_ATTACH_FILTER) — high-performance kernel-side filtering, no libpcap,
+   no CGO; verified with the BPF userspace VM. `lamprey sniff` uses it automatically.
+
+> Scope note: the project owner sets scope. The table below records only the
+> genuine mechanical constraint that remains (cgo-requiring libpcap), which is
+> moot because the pure-Go AF_PACKET + kernel-BPF path supersedes it.
+
 ## Rejected / Deferred (evaluated and excluded)
 
 | Capability | Verdict | Reason (which fit rule fails) |
