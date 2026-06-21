@@ -10,20 +10,23 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/loudmumble/lamprey/pkg/alert"
 	"github.com/loudmumble/lamprey/pkg/capture"
-	"github.com/loudmumble/lamprey/pkg/detector"
-	"github.com/loudmumble/lamprey/pkg/dissector"
 	"github.com/loudmumble/lamprey/pkg/filter"
 	"github.com/spf13/cobra"
 )
 
 var (
-	sniffList     bool
-	sniffFilter   string
-	sniffWrite    string
-	sniffCount    int
-	sniffDuration time.Duration
-	sniffQuiet    bool
+	sniffList         bool
+	sniffFilter       string
+	sniffWrite        string
+	sniffCount        int
+	sniffDuration     time.Duration
+	sniffQuiet        bool
+	sniffRules        string
+	sniffAlertFile    string
+	sniffAlertFormat  string
+	sniffAlertWebhook string
 )
 
 var sniffCmd = &cobra.Command{
@@ -73,11 +76,18 @@ var sniffCmd = &cobra.Command{
 			cancel()
 		}()
 
-		diss := dissector.NewProtocolDissector(true)
-		det := detector.NewCredentialDetector(true)
+		sinks, cleanup, err := buildAlertSinks(sniffAlertFile, sniffAlertFormat, sniffAlertWebhook)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		engine, err := newLiveEngine(sinks, sniffRules, 2.0)
+		if err != nil {
+			return err
+		}
 
 		var mu sync.Mutex
-		matched := 0
+		matched, alerts := 0, 0
 		fmt.Fprintf(w, "Sniffing on %s (filter=%q). Ctrl-C to stop.\n", iface, sniffFilter)
 
 		cap := capture.NewPacketCapture()
@@ -93,29 +103,30 @@ var sniffCmd = &cobra.Command{
 			if pcapWriter != nil {
 				_ = pcapWriter.WritePacket(p.Timestamp, p.RawData)
 			}
+			proto, events := engine.process(p) // runs full pipeline + emits alerts
+			alerts += len(events)
 			if !sniffQuiet {
-				printLive(w, diss, det, p)
+				printLive(w, proto, p, events)
 			}
 			if sniffCount > 0 && n >= sniffCount {
 				return false
 			}
 			return true
 		})
-		fmt.Fprintf(w, "\nCaptured %d matching packet(s).\n", matched)
+		fmt.Fprintf(w, "\nCaptured %d matching packet(s); %d alert(s).\n", matched, alerts)
 		return err
 	},
 }
 
-func printLive(w interface{ Write([]byte) (int, error) }, diss *dissector.ProtocolDissector, det *detector.CredentialDetector, p *capture.ParsedPacket) {
-	d := diss.Dissect(p)
+func printLive(w interface{ Write([]byte) (int, error) }, proto string, p *capture.ParsedPacket, events []alert.Event) {
 	src, dst := "?", "?"
 	if p.IP != nil {
 		src, dst = p.IP.SrcIP, p.IP.DstIP
 	}
 	sp, dp, _ := p.L4Ports()
-	line := fmt.Sprintf("[%.3f] %s:%d -> %s:%d  %s", p.Timestamp, src, sp, dst, dp, d.Protocol)
-	if creds := det.ScanPacket(p); len(creds) > 0 {
-		line += fmt.Sprintf("  !! %d credential(s)", len(creds))
+	line := fmt.Sprintf("[%.3f] %s:%d -> %s:%d  %s", p.Timestamp, src, sp, dst, dp, proto)
+	if len(events) > 0 {
+		line += fmt.Sprintf("  !! %d finding(s)", len(events))
 	}
 	fmt.Fprintln(w, line)
 }
@@ -143,5 +154,9 @@ func init() {
 	sniffCmd.Flags().IntVar(&sniffCount, "count", 0, "Stop after N matching packets (0 = unlimited)")
 	sniffCmd.Flags().DurationVar(&sniffDuration, "duration", 0, "Stop after this duration (e.g. 30s)")
 	sniffCmd.Flags().BoolVar(&sniffQuiet, "quiet", false, "Suppress per-packet output")
+	sniffCmd.Flags().StringVar(&sniffRules, "rules", "", "Additional IDS rules file (.yaml/.json/.rules)")
+	sniffCmd.Flags().StringVar(&sniffAlertFile, "alert-file", "", "Append live findings as alerts to a file")
+	sniffCmd.Flags().StringVar(&sniffAlertFormat, "alert-format", "jsonl", "Alert format: jsonl, cef, leef, syslog")
+	sniffCmd.Flags().StringVar(&sniffAlertWebhook, "alert-webhook", "", "POST live findings as JSON to this webhook URL")
 	rootCmd.AddCommand(sniffCmd)
 }
