@@ -113,6 +113,7 @@ type BuildReportOpts struct {
 	HTTPTxns    []SummaryItem
 	TLSCerts    []SummaryItem
 	Rollups     []SummaryItem
+	MLAnomalies []SummaryItem
 	PacketCount int
 	Duration    float64
 }
@@ -232,6 +233,15 @@ func (r *TrafficReporter) BuildReport(opts BuildReportOpts) *TrafficReport {
 			section.Add(h.Summary())
 		}
 		section.Summary = fmt.Sprintf("%d host(s) discovered", len(opts.Hosts))
+		report.AddSection(section)
+	}
+
+	if len(opts.MLAnomalies) > 0 {
+		section := NewReportSection("ML Anomalies")
+		for _, m := range opts.MLAnomalies {
+			section.Add(m.Summary())
+		}
+		section.Summary = fmt.Sprintf("%d flow(s) flagged by Isolation Forest", len(opts.MLAnomalies))
 		report.AddSection(section)
 	}
 

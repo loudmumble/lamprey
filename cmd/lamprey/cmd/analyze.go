@@ -42,6 +42,7 @@ var (
 	analyzeWorkers      int
 	analyzeHTTP         bool
 	analyzeRollups      bool
+	analyzeML           bool
 	analyzeFilter       string
 	analyzeLimit        int
 	analyzeOutput       string
@@ -250,6 +251,12 @@ var analyzeCmd = &cobra.Command{
 			rollupItems = collectRollups(packets, dissections)
 		}
 
+		// ML (Isolation Forest) anomaly scoring over flows
+		var mlItems []reporter.SummaryItem
+		if analyzeML {
+			mlItems = collectMLAnomalies(packets, 10)
+		}
+
 		// Target identification
 		ti := target.NewTargetIdentifier()
 		ti.ProcessMany(packets)
@@ -280,6 +287,7 @@ var analyzeCmd = &cobra.Command{
 			HTTPTxns:    httpItems,
 			TLSCerts:    tlsCertItems,
 			Rollups:     rollupItems,
+			MLAnomalies: mlItems,
 			Hosts:       hostItems,
 			PacketCount: len(packets),
 			Duration:    duration,
@@ -418,6 +426,7 @@ func init() {
 	analyzeCmd.Flags().IntVar(&analyzeWorkers, "workers", 1, "Concurrent dissection workers (>1 enables the parallel pipeline)")
 	analyzeCmd.Flags().BoolVar(&analyzeHTTP, "http", true, "Extract HTTP transactions and scan decoded (chunked/gzip) bodies")
 	analyzeCmd.Flags().BoolVar(&analyzeRollups, "rollups", true, "Include top-N talkers/ports/protocols summary")
+	analyzeCmd.Flags().BoolVar(&analyzeML, "ml", false, "Score flows with an Isolation Forest (ML anomaly detection)")
 	analyzeCmd.Flags().StringVar(&analyzeFilter, "filter", "", "Pre-filter packets (e.g. \"tcp and port 443\")")
 	analyzeCmd.Flags().IntVar(&analyzeLimit, "limit", 0, "Analyze only the first N packets (0 = all)")
 	analyzeCmd.Flags().StringVarP(&analyzeOutput, "output", "o", "", "Write the report to a file instead of stdout")

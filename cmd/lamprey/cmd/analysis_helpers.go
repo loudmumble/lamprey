@@ -16,6 +16,7 @@ import (
 	"github.com/loudmumble/lamprey/pkg/geoip"
 	"github.com/loudmumble/lamprey/pkg/httpx"
 	"github.com/loudmumble/lamprey/pkg/ioc"
+	"github.com/loudmumble/lamprey/pkg/mlanomaly"
 	"github.com/loudmumble/lamprey/pkg/oui"
 	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/reporter"
@@ -506,4 +507,49 @@ func topIntByInt(m map[int]int, n int) []ikv {
 		s = s[:n]
 	}
 	return s
+}
+
+// mlRow is a reportable ML-anomaly finding.
+type mlRow struct{ m map[string]interface{} }
+
+func (r mlRow) Summary() map[string]interface{} { return r.m }
+
+// collectMLAnomalies builds per-flow feature vectors and scores them with an
+// Isolation Forest, returning the top-N most anomalous flows.
+func collectMLAnomalies(packets []*capture.ParsedPacket, topN int) []reporter.SummaryItem {
+	tr := flow.NewTracker()
+	tr.AddMany(packets)
+	flows := tr.Flows()
+	if len(flows) < 8 { // too few samples for meaningful unsupervised scoring
+		return nil
+	}
+	data := make([][]float64, len(flows))
+	for i, f := range flows {
+		data[i] = []float64{
+			float64(f.TxBytes), float64(f.RxBytes),
+			float64(f.Packets()), f.Duration(), float64(f.DstPort),
+		}
+	}
+	var items []reporter.SummaryItem
+	for _, s := range mlanomaly.TopAnomalies(data, topN, 1337) {
+		if s.Score < 0.5 {
+			continue // only report genuinely anomalous flows
+		}
+		f := flows[s.Index]
+		sev := "low"
+		if s.Score >= 0.7 {
+			sev = "high"
+		} else if s.Score >= 0.6 {
+			sev = "medium"
+		}
+		items = append(items, mlRow{map[string]interface{}{
+			"flow":     fmt.Sprintf("%s:%d->%s:%d", f.SrcIP, f.SrcPort, f.DstIP, f.DstPort),
+			"proto":    f.Proto,
+			"bytes":    f.Bytes(),
+			"packets":  f.Packets(),
+			"score":    int(s.Score*1000) / 1000.0,
+			"severity": sev,
+		}})
+	}
+	return items
 }
