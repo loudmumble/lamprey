@@ -326,6 +326,32 @@ green; all cross-compile targets CGO-free.
 
 ---
 
+## v2.1 — Enhancements & quality-of-life — ✅ COMPLETE (2026-06-20)
+
+A follow-on set of high-value, in-scope additions (all pure-Go/stdlib, tested;
+289 root tests green, all cross-compile targets CGO-free):
+
+1. **HTTP decode + transactions** (`pkg/httpx`): de-chunk and gzip/deflate
+   decompress HTTP bodies before credential/IDS scanning (closes a real recall
+   blind spot — verified: secrets recovered from a gzipped body); HTTP
+   Transactions report section; `carve` now extracts chunked/compressed artifacts.
+2. **DNS answer decoding**: A/AAAA/CNAME/NS/TXT records, `ResolvedIPs`,
+   `IsNXDomain`; resolved-IP (passive-DNS) IOC matching.
+3. **ICMP + ARP parsing**: with ARP-spoof (IP↔MAC conflict) and ICMP echo-sweep
+   anomaly detection.
+4. **TLS certificate inspection**: leaf subject/issuer/SAN/validity/key-size with
+   expired/self-signed/weak-key/weak-signature warnings.
+5. **Full live pipeline + alerting** in `sniff`: dissection + credentials + IDS +
+   DNS + anomalies emitted live to file/syslog/CEF/LEEF/webhook sinks.
+6. **Top-N rollups**: top talkers, destination ports, protocols.
+7. **CI ergonomics**: `--fail-on <severity>` exit gate, `-o/--output`.
+8. **`--filter` + `--limit`** on `analyze` (reuses the filter language).
+9. **`lamprey rules validate|list`** and `--config` (YAML seeds unset flags).
+10. **MaxMind `.mmdb` reader** (pure-Go binary-tree + data-section decoder);
+    `--geoip` auto-detects `.mmdb` vs CSV.
+
+---
+
 ## Rejected / Deferred (evaluated and excluded)
 
 | Capability | Verdict | Reason (which fit rule fails) |

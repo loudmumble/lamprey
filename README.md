@@ -10,8 +10,12 @@ Real-time network traffic analysis and Intrusion Detection System (IDS). Lamprey
 
 - **Live Interface Sniffing** -- Bind to any network interface for real-time traffic monitoring (no libpcap required). Linux-only (raw AF_PACKET socket); file analysis works on all platforms.
 - **IDS Signature Scanner** -- Aho-Corasick multi-pattern engine; built-in signatures plus YAML/JSON rule files and a Suricata-subset importer. Exposed via `lamprey scan` and `analyze --ids`.
-- **DNS analysis** -- parses DNS over UDP/TCP and flags tunneling and DGA domains via entropy heuristics.
-- **TLS fingerprinting** -- extracts SNI/ALPN/versions and computes JA3 and JA4 fingerprints from the clear-text handshake (no decryption).
+- **DNS analysis** -- parses DNS over UDP/TCP (questions + answers), flags tunneling and DGA domains via entropy heuristics, and matches resolved IPs against IOC feeds (passive DNS).
+- **TLS fingerprinting & cert inspection** -- extracts SNI/ALPN/versions, computes JA3 and JA4 from the clear-text handshake (no decryption), and flags expired/self-signed/weak certificates.
+- **HTTP analysis** -- parses requests/responses, de-chunks and decompresses (gzip/deflate) bodies before scanning, and extracts artifacts.
+- **ICMP & ARP** -- parses both, with ARP-spoofing (IP↔MAC conflict) and ICMP echo-sweep detection.
+- **Enrichment** -- flows (bytes/packets/duration), MAC OUI vendor, p0f-style passive OS fingerprint, GeoIP/ASN (MaxMind `.mmdb` or CSV), and local IOC matching.
+- **Outputs & integration** -- JSON/table/CSV/YAML/SARIF/HTML reports, CEF/LEEF/syslog/JSONL alerts to file or webhook, `--fail-on` CI gate, and JSONL session persistence.
 - **Credential detection v2** -- passwords, API keys, private keys, JWTs, NTLM, and provider tokens (GitHub/Slack/Google/Stripe) with validators and entropy gating.
 - **Premium Wails GUI** -- Glassmorphism dashboard with real-time packet visualization and security alerts.
 - **PCAP & PCAPNG analysis** -- load and parse both classic `.pcap` (little/big-endian, microsecond and nanosecond) and `.pcapng` files with a pure-Go parser. Streaming loader keeps memory bounded on large captures.
@@ -132,13 +136,21 @@ lamprey analyze [OPTIONS] PCAP_FILE
 | `--anomalies` | `true` | Run statistical anomaly detection |
 | `--reassemble` | `false` | Reassemble TCP streams before credential scanning (catches secrets split across packets) |
 | `--dns` | `true` | Detect DNS tunneling / DGA domains |
-| `--tls` | `true` | Fingerprint TLS handshakes (SNI, JA3, JA4) |
+| `--tls` | `true` | Fingerprint TLS handshakes (SNI, JA3, JA4) and inspect certificates |
 | `--ids` | `true` | Scan payloads with the IDS signature engine |
 | `--rules string` | – | Additional IDS rules file (`.yaml`/`.json`/`.rules`) |
+| `--http` | `true` | Extract HTTP transactions; scan de-chunked/decompressed bodies |
 | `--flows` | `true` | Build bidirectional flow/conversation records |
+| `--rollups` | `true` | Include top-N talkers / ports / protocols summary |
 | `--ioc string` | – | Local IOC feed (IPs/domains/hashes) to match |
-| `--geoip string` | – | GeoIP CSV (`CIDR,country[,asn]`) for host enrichment |
+| `--geoip string` | – | GeoIP database for host enrichment: MaxMind `.mmdb` or CSV (`CIDR,country[,asn]`) |
 | `--workers int` | `1` | Concurrent dissection workers (`>1` enables the parallel pipeline) |
+| `--filter string` | – | Pre-filter packets (e.g. `"tcp and port 443"`) |
+| `--limit int` | `0` | Analyze only the first N packets (0 = all) |
+| `--threshold float` | `2.0` | Anomaly detection standard-deviation threshold |
+| `--config string` | – | YAML config file seeding defaults for unset flags |
+| `-o, --output string` | – | Write the report to a file instead of stdout |
+| `--fail-on string` | – | Exit non-zero if any finding is ≥ this severity (`info`/`low`/`medium`/`high`/`critical`) |
 | `--alert-file string` | – | Append findings as alerts to a file |
 | `--alert-format string` | `jsonl` | Alert format: `jsonl`, `cef`, `leef`, `syslog` |
 | `--alert-webhook string` | – | POST findings as JSON to this webhook URL |
@@ -146,6 +158,8 @@ lamprey analyze [OPTIONS] PCAP_FILE
 | `--save string` | – | Append a session record to a JSONL store |
 
 > Status/diagnostic lines are written to **stderr**, so `stdout` stays clean for piping `json`/`sarif`/`csv` output.
+
+**CI gate example:** `lamprey analyze cap.pcap --format sarif -o out.sarif --fail-on high`
 
 **Examples:**
 
@@ -273,13 +287,32 @@ lamprey sniff [OPTIONS] [INTERFACE]
 | `--count int` | `0` | Stop after N matching packets (0 = unlimited) |
 | `--duration duration` | `0` | Stop after this duration, e.g. `30s` |
 | `--quiet` | `false` | Suppress per-packet output |
+| `--rules string` | – | Additional IDS rules file for the live engine |
+| `--alert-file string` | – | Append live findings as alerts to a file |
+| `--alert-format string` | `jsonl` | Alert format: `jsonl`, `cef`, `leef`, `syslog` |
+| `--alert-webhook string` | – | POST live findings as JSON to this webhook URL |
+
+`sniff` runs the **full live pipeline** — dissection, credential detection, IDS signatures, DNS tunneling/DGA, and statistical/ARP/ICMP anomalies — emitting findings to the alert sinks as they happen.
 
 ```bash
 lamprey sniff --list
 sudo lamprey sniff eth0 --filter "tcp and port 80" --count 100 --write out.pcap
+sudo lamprey sniff eth0 --alert-file alerts.cef --alert-format cef
 ```
 
 The filter language is a readable subset of tcpdump syntax: `tcp`, `udp`, `ip`, `ip6`, `port N`, `src/dst port N`, `host A`, `src/dst host A`, joined with `and`/`or` and negated with `not`.
+
+---
+
+### `lamprey rules`
+
+Inspect and validate IDS signature rule files.
+
+```bash
+lamprey rules validate myrules.yaml   # parse and report signature count / errors
+lamprey rules list                    # list built-in signatures
+lamprey rules list myrules.rules      # built-ins + a Suricata-subset file
+```
 
 ---
 
