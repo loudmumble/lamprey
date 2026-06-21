@@ -26,11 +26,20 @@ Real-time network traffic analysis and IDS. Sniffs live interfaces or parses PCA
 - CGO_ENABLED=0, no libpcap required for PCAP analysis
 - Module: `github.com/loudmumble/lamprey`
 
+## Optional syscalld integration
+`lamprey monitor` fuses live capture with host process attribution (which PID/
+process owns a flow) via the syscalld sensor library. It is OPTIONAL and behind a
+build tag so the default binary stays dependency-light:
+- Default build: `pkg/hostattr` uses a no-op stub; `monitor` runs capture+detection only.
+- Fused build: `make build-syscalld` (or `go build -tags syscalld`, Linux) enables
+  real attribution. go.mod has `replace github.com/loudmumble/syscalld => ../syscalld`.
+
 ## Build Commands
 ```bash
 make build-local    # Build for current platform → build/lamprey
+make build-syscalld # Optional: Linux build with process attribution (-tags syscalld)
 make build          # Cross-compile (linux/amd64, darwin/amd64, windows/amd64)
-make test           # Run all tests (308 tests)
+make test           # Run all tests (310 tests)
 make test-short     # Short output test run
 ./install.sh        # Auto-detect OS, build only
 ./install.sh --install  # Build + copy to /usr/local/bin/
@@ -66,6 +75,7 @@ pkg/
   tlsdecrypt/       TLS 1.3/1.2 decryption from an NSS key-log (SSLKEYLOGFILE)
   probe/            Active recon (TCP connect scan, banners, CIDR discovery)
   mlanomaly/        Isolation Forest (unsupervised ML anomaly detection)
+  hostattr/         Flow→process attribution via syscalld (optional, build-tagged)
   pipeline/         Generic order-preserving concurrent worker pool
   alert/            Alert formatters (CEF/LEEF/syslog/JSONL) + file/webhook sinks
   carve/            HTTP artifact extraction (opt-in)
@@ -96,6 +106,6 @@ lamprey serve                              # MCP server (stdio transport)
 ## Hard Rules
 - GitLab only — no GitHub
 - No libpcap dependency in PCAP analysis path — pure-Go parser only
-- All tests must stay green (308 and growing) — `make test` before committing
+- All tests must stay green (310 and growing) — `make test` before committing
 - `CGO_ENABLED=0` for all builds
 - WebSocket server binds to `127.0.0.1` by default — non-localhost requires explicit `--host` flag

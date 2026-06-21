@@ -1,4 +1,4 @@
-.PHONY: build build-local build-linux build-darwin build-win build-android build-all test test-short bench clean
+.PHONY: build build-local build-syscalld build-linux build-darwin build-win build-android build-all test test-short bench clean
 
 BINARY_NAME := lamprey
 BUILD_DIR   := build
@@ -13,6 +13,13 @@ build-local:
 	@mkdir -p $(BUILD_DIR)
 	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME) .
 	@echo "Built: $(BUILD_DIR)/$(BINARY_NAME)"
+
+# build-syscalld: optional fused build with host process attribution via the
+# syscalld sensor library (Linux only). Requires ../syscalld (replace directive).
+build-syscalld:
+	@mkdir -p $(BUILD_DIR)
+	CGO_ENABLED=0 GOOS=linux $(GO) build -tags syscalld -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-syscalld .
+	@echo "Built: $(BUILD_DIR)/$(BINARY_NAME)-syscalld (with process attribution)"
 
 build-linux:
 	@mkdir -p $(BUILD_DIR)

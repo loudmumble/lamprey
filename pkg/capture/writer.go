@@ -26,8 +26,8 @@ func (p *PcapWriter) WriteHeader() error {
 	}
 	var h [24]byte
 	binary.LittleEndian.PutUint32(h[0:4], PcapMagicLE)
-	binary.LittleEndian.PutUint16(h[4:6], 2)  // version major
-	binary.LittleEndian.PutUint16(h[6:8], 4)  // version minor
+	binary.LittleEndian.PutUint16(h[4:6], 2)        // version major
+	binary.LittleEndian.PutUint16(h[6:8], 4)        // version minor
 	binary.LittleEndian.PutUint32(h[16:20], 262144) // snaplen
 	binary.LittleEndian.PutUint32(h[20:24], 1)      // LINKTYPE_ETHERNET
 	if _, err := p.w.Write(h[:]); err != nil {

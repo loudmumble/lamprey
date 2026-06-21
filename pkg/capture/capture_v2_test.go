@@ -16,7 +16,7 @@ import (
 
 func ethHdr(ethertype uint16) []byte {
 	b := make([]byte, 14)
-	copy(b[0:6], []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}) // dst MAC
+	copy(b[0:6], []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff})  // dst MAC
 	copy(b[6:12], []byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}) // src MAC
 	binary.BigEndian.PutUint16(b[12:14], ethertype)
 	return b

@@ -45,9 +45,25 @@ func newLiveEngine(sinks []alert.Sink, rulesFile string, threshold float64) (*li
 	}, nil
 }
 
-// process runs the pipeline for one packet, returning the detected protocol and
-// any alert events (already emitted to the configured sinks).
+// process runs the pipeline and emits findings to the configured sinks.
 func (e *liveEngine) process(p *capture.ParsedPacket) (string, []alert.Event) {
+	proto, events := e.detect(p)
+	e.emitAll(events)
+	return proto, events
+}
+
+// emitAll sends events to every configured sink.
+func (e *liveEngine) emitAll(events []alert.Event) {
+	for _, ev := range events {
+		for _, s := range e.sinks {
+			_ = s.Emit(ev)
+		}
+	}
+}
+
+// detect runs the pipeline for one packet and returns the detected protocol and
+// alert events WITHOUT emitting them (caller may annotate then emitAll).
+func (e *liveEngine) detect(p *capture.ParsedPacket) (string, []alert.Event) {
 	d := e.diss.Dissect(p)
 	src, dst := "", ""
 	if p.IP != nil {
@@ -98,11 +114,6 @@ func (e *liveEngine) process(p *capture.ParsedPacket) (string, []alert.Event) {
 		})
 	}
 
-	for _, ev := range events {
-		for _, s := range e.sinks {
-			_ = s.Emit(ev)
-		}
-	}
 	return string(d.Protocol), events
 }
 

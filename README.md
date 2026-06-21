@@ -21,6 +21,7 @@ Real-time network traffic analysis and Intrusion Detection System (IDS). Lamprey
 - **Advanced IDS rules** -- Suricata/Snort multi-content (offset/depth/distance/within), PCRE, and stateful flowbits (`scan --suricata`).
 - **ML anomaly detection** -- unsupervised Isolation Forest scoring per-flow features (`analyze --ml`).
 - **Kernel-side BPF filtering** -- common `sniff` filters compile to classic BPF attached in-kernel (SO_ATTACH_FILTER), no libpcap.
+- **Host process attribution** -- `lamprey monitor` annotates flows with the owning process (PID/comm/UID) via the optional, build-tagged [syscalld](https://gitlab.loudmumble.com/loudmumble/syscalld) integration (NDR + endpoint).
 - **Credential detection v2** -- passwords, API keys, private keys, JWTs, NTLM, and provider tokens (GitHub/Slack/Google/Stripe) with validators and entropy gating.
 - **Premium Wails GUI** -- Glassmorphism dashboard with real-time packet visualization and security alerts.
 - **PCAP & PCAPNG analysis** -- load and parse both classic `.pcap` (little/big-endian, microsecond and nanosecond) and `.pcapng` files with a pure-Go parser. Streaming loader keeps memory bounded on large captures.
@@ -365,6 +366,39 @@ lamprey tls-decrypt PCAP_FILE --keylog keys.log
 SSLKEYLOGFILE=keys.log curl https://example.com   # (capture separately)
 lamprey tls-decrypt capture.pcap --keylog keys.log
 ```
+
+---
+
+### `lamprey monitor`
+
+Live network detection with **host process attribution** — fuses Lamprey's
+wire-level analysis with the [syscalld](https://gitlab.loudmumble.com/loudmumble/syscalld)
+kernel sensor library so each flow is annotated with the owning process
+(PID/comm/UID). NDR + endpoint context in one stream.
+
+```
+lamprey monitor INTERFACE [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--filter string` | – | Capture filter (kernel BPF when supported) |
+| `--rules string` | – | Additional IDS rules file |
+| `--duration duration` | `0` | Stop after this duration |
+| `--alert-file` / `--alert-format` / `--alert-webhook` | – | Emit findings to a sink |
+| `--quiet` | `false` | Suppress per-packet output |
+
+Process attribution is **optional and build-tagged** to keep the default binary
+lean. Build the fused binary on Linux with:
+
+```bash
+make build-syscalld          # or: go build -tags syscalld
+sudo ./build/lamprey-syscalld monitor eth0 --filter "tcp and port 443"
+```
+
+Without the `syscalld` tag, `monitor` runs capture + detection only and prints
+*"Process attribution: disabled"*. The fused build requires the sibling
+`../syscalld` checkout (wired via a `replace` directive) and Linux + `CAP_NET_RAW`.
 
 ---
 

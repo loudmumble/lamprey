@@ -376,6 +376,19 @@ Previously-deferred items, now built in pure Go (no CGO), each tested:
 > genuine mechanical constraint that remains (cgo-requiring libpcap), which is
 > moot because the pure-Go AF_PACKET + kernel-BPF path supersedes it.
 
+### syscalld integration — ✅ COMPLETE (2026-06-21)
+
+`lamprey monitor` fuses live network detection with **host process attribution**
+(which PID/process/UID owns each flow) by embedding the syscalld sensor library
+(`pkg/hostattr`). This is the non-duplicative NDR×endpoint correlation: Lamprey
+keeps wire-level analysis; syscalld supplies the owning process. Integration is
+**optional and build-tagged** (`-tags syscalld`, `make build-syscalld`, Linux)
+with a local `replace … => ../syscalld`, so the default binary pulls no new
+dependencies and `monitor` degrades to capture+detection only. Verified: default
+vs tagged builds both compile/run; attributor ingest/lookup unit-tested under the
+tag; stub path tested by default. (Note: syscalld is, per the portal spec, the
+sensor backbone for aegis/sentinel/agora; Lamprey now consumes it the same way.)
+
 ## Rejected / Deferred (evaluated and excluded)
 
 | Capability | Verdict | Reason (which fit rule fails) |
