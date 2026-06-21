@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+
+	"golang.org/x/net/bpf"
 )
 
 // StartLiveCapture is unsupported on non-Linux platforms because the pure-Go
@@ -17,5 +19,10 @@ func (pc *PacketCapture) StartLiveCapture(iface string, callback func(*ParsedPac
 
 // StartLiveCaptureCtx is unsupported on non-Linux platforms.
 func (pc *PacketCapture) StartLiveCaptureCtx(ctx context.Context, iface string, cb func(*ParsedPacket) bool) error {
+	return fmt.Errorf("live capture is not supported on %s; use PCAP file analysis instead", runtime.GOOS)
+}
+
+// StartLiveCaptureCtxBPF is unsupported on non-Linux platforms.
+func (pc *PacketCapture) StartLiveCaptureCtxBPF(ctx context.Context, iface string, prog []bpf.RawInstruction, cb func(*ParsedPacket) bool) error {
 	return fmt.Errorf("live capture is not supported on %s; use PCAP file analysis instead", runtime.GOOS)
 }

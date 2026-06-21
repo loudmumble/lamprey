@@ -9,6 +9,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
+	"golang.org/x/net/bpf"
 )
 
 // StartLiveCapture starts a live capture on the specified interface using a raw
@@ -21,14 +22,27 @@ func (pc *PacketCapture) StartLiveCapture(iface string, callback func(*ParsedPac
 	})
 }
 
-// StartLiveCaptureCtx is a stoppable live capture: it returns when ctx is
-// cancelled, when the callback returns false, or on a capture error. Linux-only.
+// StartLiveCaptureCtx is a stoppable live capture (no kernel filter).
 func (pc *PacketCapture) StartLiveCaptureCtx(ctx context.Context, iface string, cb func(*ParsedPacket) bool) error {
+	return pc.StartLiveCaptureCtxBPF(ctx, iface, nil, cb)
+}
+
+// StartLiveCaptureCtxBPF is a stoppable live capture that, when prog is
+// non-empty, attaches a classic BPF program to the socket for in-kernel
+// filtering (high performance — non-matching packets never cross to userspace).
+// Linux-only.
+func (pc *PacketCapture) StartLiveCaptureCtxBPF(ctx context.Context, iface string, prog []bpf.RawInstruction, cb func(*ParsedPacket) bool) error {
 	handle, err := pcapgo.NewEthernetHandle(iface)
 	if err != nil {
 		return fmt.Errorf("open interface %s: %w", iface, err)
 	}
 	defer handle.Close()
+
+	if len(prog) > 0 {
+		if err := handle.SetBPF(prog); err != nil {
+			return fmt.Errorf("attach BPF filter: %w", err)
+		}
+	}
 
 	src := gopacket.NewPacketSource(handle, layers.LayerTypeEthernet)
 	packets := src.Packets()

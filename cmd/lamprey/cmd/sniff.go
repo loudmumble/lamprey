@@ -86,12 +86,19 @@ var sniffCmd = &cobra.Command{
 			return err
 		}
 
+		// Prefer an in-kernel BPF filter when the expression supports it.
+		bpfProg, kernelBPF := filter.CompileBPF(sniffFilter)
+		mode := "userspace filter"
+		if kernelBPF {
+			mode = "kernel BPF filter"
+		}
+
 		var mu sync.Mutex
 		matched, alerts := 0, 0
-		fmt.Fprintf(w, "Sniffing on %s (filter=%q). Ctrl-C to stop.\n", iface, sniffFilter)
+		fmt.Fprintf(w, "Sniffing on %s (filter=%q, %s). Ctrl-C to stop.\n", iface, sniffFilter, mode)
 
 		cap := capture.NewPacketCapture()
-		err = cap.StartLiveCaptureCtx(ctx, iface, func(p *capture.ParsedPacket) bool {
+		err = cap.StartLiveCaptureCtxBPF(ctx, iface, bpfProg, func(p *capture.ParsedPacket) bool {
 			if !flt.Match(p) {
 				return true
 			}
