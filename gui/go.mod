@@ -40,6 +40,6 @@ require (
 	golang.org/x/text v0.22.0 // indirect
 )
 
-// replace github.com/wailsapp/wails/v2 v2.11.0 => /home/mumble/go/pkg/mod
+// replace github.com/wailsapp/wails/v2 v2.11.0 => $HOME/go/pkg/mod
 
 replace github.com/loudmumble/lamprey => ..

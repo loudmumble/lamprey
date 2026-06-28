@@ -1,6 +1,6 @@
 // Package hostattr attributes network flows to the owning host process by
 // correlating Lamprey's 5-tuples with kernel/host telemetry from the syscalld
-// sensor library (https://gitlab.loudmumble.com/loudmumble/syscalld).
+// sensor library (https://git.example.com/loudmumble/syscalld).
 //
 // The syscalld dependency is OPTIONAL and behind a build tag: build with
 // `-tags syscalld` (Linux) to enable real attribution; the default build uses a
