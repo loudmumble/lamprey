@@ -26,14 +26,11 @@ var scanCmd = &cobra.Command{
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		w := cmd.OutOrStdout()
-		data, err := os.ReadFile(args[0])
-		if err != nil {
-			return fmt.Errorf("read PCAP: %w", err)
-		}
+		ew := cmd.ErrOrStderr()
 		cap := capture.NewPacketCapture()
-		packets, err := cap.LoadPcapBytes(data)
+		packets, err := cap.LoadPcap(args[0])
 		if err != nil {
-			return fmt.Errorf("parse PCAP: %w", err)
+			return fmt.Errorf("read/parse PCAP: %w", err)
 		}
 
 		sc := scanner.NewScanner()
@@ -49,7 +46,7 @@ var scanCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(w, "Loaded %d rules from %s\n", n, scanRulesFile)
+			fmt.Fprintf(ew, "Loaded %d rules from %s\n", n, scanRulesFile)
 		}
 
 		re := reassembly.New()
@@ -63,8 +60,9 @@ var scanCmd = &cobra.Command{
 			out = append(out, it.Summary())
 		}
 
-		// Advanced Suricata rules (multi-content/pcre/flowbits) over streams.
+		// Advanced Suricata rules (multi-content/pcre/flowbits) over TCP streams & UDP payloads.
 		advHits := 0
+		advRules := 0
 		if scanSuricata != "" {
 			rd, err := os.ReadFile(scanSuricata)
 			if err != nil {
@@ -75,9 +73,11 @@ var scanCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(w, "Loaded %d advanced rule(s) from %s\n", nr, scanSuricata)
+			advRules = nr
+			fmt.Fprintf(ew, "Loaded %d advanced rule(s) from %s\n", nr, scanSuricata)
 			for _, s := range streams {
-				for _, h := range eng.Scan(s.Data, s.FlowKey()) {
+				meta := &scanner.PacketMeta{Proto: "tcp", SrcIP: s.SrcIP, DstIP: s.DstIP, SrcPort: s.SrcPort, DstPort: s.DstPort}
+				for _, h := range eng.ScanWithMeta(s.Data, s.FlowKey(), meta) {
 					advHits++
 					out = append(out, map[string]interface{}{
 						"signature": h.Name, "sid": h.SID, "severity": h.Severity,
@@ -85,9 +85,32 @@ var scanCmd = &cobra.Command{
 					})
 				}
 			}
+			for _, p := range packets {
+				if p.TCP != nil || len(p.Payload) == 0 {
+					continue
+				}
+				srcIP, dstIP := "", ""
+				if p.IP != nil {
+					srcIP, dstIP = p.IP.SrcIP, p.IP.DstIP
+				}
+				sp, dp, _ := p.L4Ports()
+				proto := "udp"
+				if p.UDP == nil && p.IP != nil {
+					proto = p.IP.ProtocolName()
+				}
+				fk := fmt.Sprintf("%s/%s:%d->%s:%d", proto, srcIP, sp, dstIP, dp)
+				meta := &scanner.PacketMeta{Proto: proto, SrcIP: srcIP, DstIP: dstIP, SrcPort: sp, DstPort: dp}
+				for _, h := range eng.ScanWithMeta(p.Payload, fk, meta) {
+					advHits++
+					out = append(out, map[string]interface{}{
+						"signature": h.Name, "sid": h.SID, "severity": h.Severity,
+						"offset": h.Offset, "src_ip": srcIP, "dst_ip": dstIP, "engine": "advanced",
+					})
+				}
+			}
 		}
 
-		fmt.Fprintf(w, "Scanned %d packets with %d signatures: %d match(es)\n", len(packets), sc.Count(), len(items)+advHits)
+		fmt.Fprintf(ew, "Scanned %d packets with %d signatures: %d match(es)\n", len(packets), sc.Count()+advRules, len(items)+advHits)
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		return enc.Encode(out)

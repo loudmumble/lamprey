@@ -24,15 +24,19 @@ const (
 	TypeProtocolAnomaly AnomalyType = "protocol_anomaly"
 	TypeARPSpoof        AnomalyType = "arp_spoof"
 	TypeICMPSweep       AnomalyType = "icmp_sweep"
+	TypeBeacon          AnomalyType = "c2_beacon"
 )
 
-// TrafficBaseline tracks running statistics for a traffic metric.
+// TrafficBaseline tracks running statistics for a traffic metric using
+// Welford's numerically stable online algorithm.
 type TrafficBaseline struct {
 	Count  int
 	Total  float64
 	SumSq  float64
 	MinVal float64
 	MaxVal float64
+	mean   float64
+	m2     float64
 }
 
 // NewTrafficBaseline creates a new baseline with infinity min/max.
@@ -48,6 +52,10 @@ func (b *TrafficBaseline) Update(value float64) {
 	b.Count++
 	b.Total += value
 	b.SumSq += value * value
+	delta := value - b.mean
+	b.mean += delta / float64(b.Count)
+	delta2 := value - b.mean
+	b.m2 += delta * delta2
 	if value < b.MinVal {
 		b.MinVal = value
 	}
@@ -61,7 +69,7 @@ func (b *TrafficBaseline) Mean() float64 {
 	if b.Count == 0 {
 		return 0.0
 	}
-	return b.Total / float64(b.Count)
+	return b.mean
 }
 
 // Variance returns the population variance.
@@ -69,8 +77,11 @@ func (b *TrafficBaseline) Variance() float64 {
 	if b.Count < 2 {
 		return 0.0
 	}
-	mean := b.Mean()
-	return (b.SumSq / float64(b.Count)) - (mean * mean)
+	v := b.m2 / float64(b.Count)
+	if v < 0 {
+		return 0.0
+	}
+	return v
 }
 
 // Stddev returns the population standard deviation.
@@ -139,17 +150,28 @@ var CommonPorts = map[int]bool{
 	8080: true, 8443: true, 27017: true,
 }
 
+const (
+	DefaultMaxAnomalies    = 100_000
+	DefaultMaxTrackedFlows = 20_000
+)
+
 // AnomalyDetector detects statistical anomalies in network traffic flows.
 type AnomalyDetector struct {
 	Threshold       float64
+	MaxAnomalies    int
+	MaxTrackedFlows int
 	Anomalies       []*Anomaly
 	sizeBaselines   map[string]*TrafficBaseline
+	volumeBaselines map[string]*TrafficBaseline
 	timingBaselines map[string]*TrafficBaseline
 	lastTimestamp   map[string]float64
 	seenPorts       map[string]map[int]bool
+	portScanAlerted map[string]bool
 	knownFlows      map[string]bool
-	ipToMAC         map[string]string         // ARP: IP -> last-seen MAC
+	flowOrder       []string
+	ipToMAC         map[string]string          // ARP: IP -> last-seen MAC
 	icmpTargets     map[string]map[string]bool // ICMP echo: src -> set of dst IPs
+	beacons         *beaconTracker
 	mu              sync.Mutex
 }
 
@@ -157,14 +179,58 @@ type AnomalyDetector struct {
 func NewAnomalyDetector(threshold float64) *AnomalyDetector {
 	return &AnomalyDetector{
 		Threshold:       threshold,
+		MaxAnomalies:    DefaultMaxAnomalies,
+		MaxTrackedFlows: DefaultMaxTrackedFlows,
 		sizeBaselines:   make(map[string]*TrafficBaseline),
+		volumeBaselines: make(map[string]*TrafficBaseline),
 		timingBaselines: make(map[string]*TrafficBaseline),
 		lastTimestamp:   make(map[string]float64),
 		seenPorts:       make(map[string]map[int]bool),
+		portScanAlerted: make(map[string]bool),
 		knownFlows:      make(map[string]bool),
 		ipToMAC:         make(map[string]string),
 		icmpTargets:     make(map[string]map[string]bool),
+		beacons:         newBeaconTracker(DefaultMaxTrackedFlows),
 	}
+}
+
+func (d *AnomalyDetector) appendAnomaliesLocked(results []*Anomaly) {
+	if len(results) == 0 {
+		return
+	}
+	maxA := d.MaxAnomalies
+	if maxA <= 0 {
+		maxA = DefaultMaxAnomalies
+	}
+	d.Anomalies = append(d.Anomalies, results...)
+	if len(d.Anomalies) > maxA {
+		d.Anomalies = d.Anomalies[len(d.Anomalies)-maxA:]
+	}
+}
+
+func (d *AnomalyDetector) evictOldestFlowLocked() {
+	maxF := d.MaxTrackedFlows
+	if maxF <= 0 {
+		maxF = DefaultMaxTrackedFlows
+	}
+	for len(d.knownFlows) >= maxF && len(d.flowOrder) > 0 {
+		oldest := d.flowOrder[0]
+		d.flowOrder = d.flowOrder[1:]
+		delete(d.knownFlows, oldest)
+		delete(d.sizeBaselines, oldest)
+		delete(d.volumeBaselines, oldest)
+		delete(d.timingBaselines, oldest)
+		delete(d.lastTimestamp, oldest)
+	}
+}
+
+// GetAnomalies returns a thread-safe snapshot of accumulated anomalies.
+func (d *AnomalyDetector) GetAnomalies() []*Anomaly {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]*Anomaly, len(d.Anomalies))
+	copy(out, d.Anomalies)
+	return out
 }
 
 // Analyze processes a single packet for anomalies.
@@ -222,7 +288,9 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 
 	// New connection detection
 	if !d.knownFlows[fk] {
+		d.evictOldestFlowLocked()
 		d.knownFlows[fk] = true
+		d.flowOrder = append(d.flowOrder, fk)
 		srcIP := ""
 		dstIP := ""
 		if packet.IP != nil {
@@ -240,9 +308,10 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 		})
 	}
 
-	// Unusual port detection
-	if _, dstPort, ok := packet.L4Ports(); ok {
-		if !CommonPorts[dstPort] && dstPort > 1024 {
+	// Unusual port detection (skip server replies from well-known ports to ephemeral client ports)
+	if srcPort, dstPort, ok := packet.L4Ports(); ok {
+		isServerReply := (srcPort <= 1024 && dstPort > 1024) || (packet.TCP != nil && packet.TCP.IsSynAck())
+		if !isServerReply && !CommonPorts[dstPort] && dstPort > 1024 {
 			srcIP := ""
 			dstIP := ""
 			if packet.IP != nil {
@@ -260,6 +329,35 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 				Details:     map[string]interface{}{"port": dstPort},
 			})
 		}
+	}
+
+	// Volume spike detection (raw packet wire bytes per flow)
+	if len(packet.RawData) > 0 {
+		rawSize := float64(len(packet.RawData))
+		volBL, ok := d.volumeBaselines[fk]
+		if !ok {
+			volBL = NewTrafficBaseline()
+			d.volumeBaselines[fk] = volBL
+		}
+		if volBL.IsAnomalous(rawSize, d.Threshold) && rawSize > volBL.Mean()*3 && rawSize >= 1024 {
+			deviation := math.Abs(rawSize-volBL.Mean()) / math.Max(volBL.Stddev(), 0.001)
+			score := math.Min(1.0, deviation/5.0)
+			srcIP, dstIP := "", ""
+			if packet.IP != nil {
+				srcIP, dstIP = packet.IP.SrcIP, packet.IP.DstIP
+			}
+			results = append(results, &Anomaly{
+				AnomalyType: TypeVolumeSpike,
+				Description: fmt.Sprintf("Volume spike in %s: %.0f bytes (mean=%.0f)", fk, rawSize, volBL.Mean()),
+				Score:       score,
+				FlowKey:     fk,
+				SrcIP:       srcIP,
+				DstIP:       dstIP,
+				Timestamp:   packet.Timestamp,
+				Details:     map[string]interface{}{"bytes": rawSize, "mean": volBL.Mean()},
+			})
+		}
+		volBL.Update(rawSize)
 	}
 
 	// Payload size anomaly
@@ -320,26 +418,47 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 	}
 	d.lastTimestamp[fk] = packet.Timestamp
 
-	// Port scan detection
-	if _, dstPort, ok := packet.L4Ports(); ok && packet.IP != nil {
-		srcKey := packet.IP.SrcIP
-		if _, ok := d.seenPorts[srcKey]; !ok {
-			d.seenPorts[srcKey] = make(map[int]bool)
-		}
-		d.seenPorts[srcKey][dstPort] = true
-		if len(d.seenPorts[srcKey]) > 20 {
-			results = append(results, &Anomaly{
-				AnomalyType: TypePortScan,
-				Description: fmt.Sprintf("Possible port scan from %s: %d unique ports", srcKey, len(d.seenPorts[srcKey])),
-				Score:       0.8,
-				SrcIP:       srcKey,
-				Timestamp:   packet.Timestamp,
-				Details:     map[string]interface{}{"port_count": len(d.seenPorts[srcKey])},
-			})
+	// Port scan detection (skip server replies; emit once per source crossing >20 ports)
+	if srcPort, dstPort, ok := packet.L4Ports(); ok && packet.IP != nil {
+		isServerReply := (srcPort <= 1024 && dstPort > 1024) || (packet.TCP != nil && packet.TCP.IsSynAck())
+		if !isServerReply {
+			srcKey := packet.IP.SrcIP
+			if _, ok := d.seenPorts[srcKey]; !ok {
+				if len(d.seenPorts) >= DefaultMaxTrackedFlows {
+					// Bound tracked sources under spoofed-IP floods
+					for k := range d.seenPorts {
+						delete(d.seenPorts, k)
+						delete(d.portScanAlerted, k)
+						break
+					}
+				}
+				d.seenPorts[srcKey] = make(map[int]bool)
+			}
+			if len(d.seenPorts[srcKey]) <= 1024 {
+				d.seenPorts[srcKey][dstPort] = true
+			}
+			if len(d.seenPorts[srcKey]) > 20 && !d.portScanAlerted[srcKey] {
+				d.portScanAlerted[srcKey] = true
+				results = append(results, &Anomaly{
+					AnomalyType: TypePortScan,
+					Description: fmt.Sprintf("Possible port scan from %s: %d unique ports", srcKey, len(d.seenPorts[srcKey])),
+					Score:       0.8,
+					SrcIP:       srcKey,
+					Timestamp:   packet.Timestamp,
+					Details:     map[string]interface{}{"port_count": len(d.seenPorts[srcKey])},
+				})
+			}
 		}
 	}
 
-	d.Anomalies = append(d.Anomalies, results...)
+	// C2 beaconing / periodicity check on client-initiated flows.
+	if _, dstPort, ok := packet.L4Ports(); ok && packet.IP != nil && d.beacons != nil {
+		if ba := d.beacons.observe(packet.IP.SrcIP, packet.IP.DstIP, dstPort, packet.Timestamp); ba != nil {
+			results = append(results, ba)
+		}
+	}
+
+	d.appendAnomaliesLocked(results)
 	return results
 }
 
@@ -374,11 +493,22 @@ func (d *AnomalyDetector) Reset() {
 	defer d.mu.Unlock()
 
 	d.sizeBaselines = make(map[string]*TrafficBaseline)
+	d.volumeBaselines = make(map[string]*TrafficBaseline)
 	d.timingBaselines = make(map[string]*TrafficBaseline)
 	d.lastTimestamp = make(map[string]float64)
 	d.seenPorts = make(map[string]map[int]bool)
+	d.portScanAlerted = make(map[string]bool)
 	d.knownFlows = make(map[string]bool)
+	d.flowOrder = nil
 	d.ipToMAC = make(map[string]string)
 	d.icmpTargets = make(map[string]map[string]bool)
+	if d.beacons != nil {
+		d.beacons.reset()
+	}
+	d.ipToMAC = make(map[string]string)
+	d.icmpTargets = make(map[string]map[string]bool)
+	if d.beacons != nil {
+		d.beacons.reset()
+	}
 	d.Anomalies = nil
 }

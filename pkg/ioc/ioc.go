@@ -5,6 +5,7 @@ package ioc
 
 import (
 	"net"
+	"regexp"
 	"strings"
 )
 
@@ -15,7 +16,11 @@ const (
 	TypeIP     Type = "ip"
 	TypeDomain Type = "domain"
 	TypeHash   Type = "hash"
+	TypeJA3    Type = "ja3"
+	TypeJA4    Type = "ja4"
 )
+
+var ja4Pattern = regexp.MustCompile(`^[tq][0-9a-z]{2}[di][0-9]{4}[0-9a-z]{2}_[0-9a-f]{12}_[0-9a-f]{12}$`)
 
 // Match is an IOC hit.
 type Match struct {
@@ -38,6 +43,8 @@ type DB struct {
 	ips     map[string]string
 	domains map[string]string
 	hashes  map[string]string
+	ja3s    map[string]string
+	ja4s    map[string]string
 }
 
 // New creates an empty DB.
@@ -46,11 +53,15 @@ func New() *DB {
 		ips:     map[string]string{},
 		domains: map[string]string{},
 		hashes:  map[string]string{},
+		ja3s:    map[string]string{},
+		ja4s:    map[string]string{},
 	}
 }
 
 // Count returns the total number of indicators.
-func (db *DB) Count() int { return len(db.ips) + len(db.domains) + len(db.hashes) }
+func (db *DB) Count() int {
+	return len(db.ips) + len(db.domains) + len(db.hashes) + len(db.ja3s) + len(db.ja4s)
+}
 
 // Add inserts an indicator, classifying it by format unless a type is given.
 func (db *DB) Add(indicator, source string) {
@@ -58,13 +69,33 @@ func (db *DB) Add(indicator, source string) {
 	if indicator == "" {
 		return
 	}
+	lower := strings.ToLower(indicator)
+	if strings.HasPrefix(lower, "ja3:") {
+		h := strings.TrimSpace(lower[4:])
+		if isHex(h) && len(h) == 32 {
+			db.ja3s[h] = source
+		}
+		return
+	}
+	if strings.HasPrefix(lower, "ja4:") {
+		h := strings.TrimSpace(lower[4:])
+		if h != "" {
+			db.ja4s[h] = source
+		}
+		return
+	}
 	switch classify(indicator) {
 	case TypeIP:
+		if parsed := net.ParseIP(indicator); parsed != nil {
+			indicator = parsed.String()
+		}
 		db.ips[indicator] = source
+	case TypeJA4:
+		db.ja4s[lower] = source
 	case TypeHash:
-		db.hashes[strings.ToLower(indicator)] = source
+		db.hashes[lower] = source
 	default:
-		db.domains[strings.ToLower(strings.TrimSuffix(indicator, "."))] = source
+		db.domains[strings.TrimSuffix(lower, ".")] = source
 	}
 }
 
@@ -90,8 +121,12 @@ func (db *DB) Load(data []byte) int {
 
 // MatchIP returns a match if ip is a known indicator.
 func (db *DB) MatchIP(ip string) (Match, bool) {
-	if src, ok := db.ips[ip]; ok {
-		return Match{Indicator: ip, Type: TypeIP, Source: src}, true
+	key := ip
+	if parsed := net.ParseIP(ip); parsed != nil {
+		key = parsed.String()
+	}
+	if src, ok := db.ips[key]; ok {
+		return Match{Indicator: key, Type: TypeIP, Source: src}, true
 	}
 	return Match{}, false
 }
@@ -117,9 +152,35 @@ func (db *DB) MatchHash(hash string) (Match, bool) {
 	return Match{}, false
 }
 
+// MatchJA3 returns a match if ja3 (32-char hex MD5) is in the JA3 or MD5 hash table.
+func (db *DB) MatchJA3(ja3 string) (Match, bool) {
+	key := strings.ToLower(strings.TrimSpace(ja3))
+	if src, ok := db.ja3s[key]; ok {
+		return Match{Indicator: key, Type: TypeJA3, Source: src}, true
+	}
+	if len(key) == 32 {
+		if src, ok := db.hashes[key]; ok {
+			return Match{Indicator: key, Type: TypeJA3, Source: src}, true
+		}
+	}
+	return Match{}, false
+}
+
+// MatchJA4 returns a match if ja4 is a known malicious/tracked JA4 fingerprint.
+func (db *DB) MatchJA4(ja4 string) (Match, bool) {
+	key := strings.ToLower(strings.TrimSpace(ja4))
+	if src, ok := db.ja4s[key]; ok {
+		return Match{Indicator: key, Type: TypeJA4, Source: src}, true
+	}
+	return Match{}, false
+}
+
 func classify(s string) Type {
 	if net.ParseIP(s) != nil {
 		return TypeIP
+	}
+	if ja4Pattern.MatchString(strings.ToLower(s)) {
+		return TypeJA4
 	}
 	if isHex(s) && (len(s) == 32 || len(s) == 40 || len(s) == 64) {
 		return TypeHash

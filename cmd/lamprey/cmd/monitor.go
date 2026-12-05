@@ -22,6 +22,7 @@ var (
 	monitorAlertFile    string
 	monitorAlertFormat  string
 	monitorAlertWebhook string
+	monitorAlertDedup   time.Duration
 	monitorQuiet        bool
 )
 
@@ -44,7 +45,7 @@ var monitorCmd = &cobra.Command{
 		}
 		bpfProg, kernelBPF := filter.CompileBPF(monitorFilter)
 
-		sinks, cleanup, err := buildAlertSinks(monitorAlertFile, monitorAlertFormat, monitorAlertWebhook)
+		sinks, cleanup, err := buildAlertSinksWithDedup(monitorAlertFile, monitorAlertFormat, monitorAlertWebhook, monitorAlertDedup)
 		if err != nil {
 			return err
 		}
@@ -53,6 +54,7 @@ var monitorCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		defer engine.flush()
 
 		ctx, cancel := context.WithCancel(cmd.Context())
 		defer cancel()
@@ -62,7 +64,14 @@ var monitorCmd = &cobra.Command{
 		}
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		go func() { <-sigCh; cancel() }()
+		defer signal.Stop(sigCh)
+		go func() {
+			select {
+			case <-sigCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 
 		attr := hostattr.New()
 		if attr.Available() {
@@ -140,6 +149,7 @@ func init() {
 	monitorCmd.Flags().StringVar(&monitorAlertFile, "alert-file", "", "Append findings as alerts to a file")
 	monitorCmd.Flags().StringVar(&monitorAlertFormat, "alert-format", "jsonl", "Alert format: jsonl, cef, leef, syslog")
 	monitorCmd.Flags().StringVar(&monitorAlertWebhook, "alert-webhook", "", "POST findings as JSON to this webhook URL")
+	monitorCmd.Flags().DurationVar(&monitorAlertDedup, "alert-dedup", 60*time.Second, "Suppress duplicate live alerts within this window (0 = disable)")
 	monitorCmd.Flags().BoolVar(&monitorQuiet, "quiet", false, "Suppress per-packet output")
 	monitorCmd.SilenceUsage = true
 	rootCmd.AddCommand(monitorCmd)

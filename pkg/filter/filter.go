@@ -17,6 +17,7 @@ package filter
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 
@@ -59,11 +60,19 @@ func Compile(expr string) (*Filter, error) {
 			group = append(group, t)
 			i += consumed
 		}
-		if len(group) > 0 {
-			f.groups = append(f.groups, group)
+		if len(group) == 0 {
+			return nil, fmt.Errorf("filter: empty clause in %q", expr)
 		}
+		f.groups = append(f.groups, group)
 	}
 	return f, nil
+}
+
+func canonicalHost(raw string) string {
+	if ip := net.ParseIP(raw); ip != nil {
+		return ip.String()
+	}
+	return raw
 }
 
 func parseTerm(toks []string) (term, int, error) {
@@ -90,14 +99,14 @@ func parseTerm(toks []string) (term, int, error) {
 		switch sub {
 		case "port":
 			n, err := strconv.Atoi(val)
-			if err != nil {
+			if err != nil || n < 0 || n > 65535 {
 				return t, 0, fmt.Errorf("filter: bad port %q", val)
 			}
 			t.kind = kw + "port"
 			t.num = n
 		case "host":
 			t.kind = kw + "host"
-			t.str = val
+			t.str = canonicalHost(val)
 		default:
 			return t, 0, fmt.Errorf("filter: expected port/host after %q", kw)
 		}
@@ -107,7 +116,7 @@ func parseTerm(toks []string) (term, int, error) {
 			return t, 0, fmt.Errorf("filter: 'port' needs a number")
 		}
 		n, err := strconv.Atoi(toks[idx+1])
-		if err != nil {
+		if err != nil || n < 0 || n > 65535 {
 			return t, 0, fmt.Errorf("filter: bad port %q", toks[idx+1])
 		}
 		t.kind = "port"
@@ -118,7 +127,7 @@ func parseTerm(toks []string) (term, int, error) {
 			return t, 0, fmt.Errorf("filter: 'host' needs an address")
 		}
 		t.kind = "host"
-		t.str = toks[idx+1]
+		t.str = canonicalHost(toks[idx+1])
 		return t, idx + 2, nil
 	default:
 		return t, 0, fmt.Errorf("filter: unknown term %q", toks[idx])

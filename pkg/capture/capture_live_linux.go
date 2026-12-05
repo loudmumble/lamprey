@@ -5,9 +5,8 @@ package capture
 import (
 	"context"
 	"fmt"
+	"sync"
 
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 	"golang.org/x/net/bpf"
 )
@@ -36,7 +35,12 @@ func (pc *PacketCapture) StartLiveCaptureCtxBPF(ctx context.Context, iface strin
 	if err != nil {
 		return fmt.Errorf("open interface %s: %w", iface, err)
 	}
-	defer handle.Close()
+
+	var closeOnce sync.Once
+	closeHandle := func() {
+		closeOnce.Do(func() { handle.Close() })
+	}
+	defer closeHandle()
 
 	if len(prog) > 0 {
 		if err := handle.SetBPF(prog); err != nil {
@@ -44,21 +48,30 @@ func (pc *PacketCapture) StartLiveCaptureCtxBPF(ctx context.Context, iface strin
 		}
 	}
 
-	src := gopacket.NewPacketSource(handle, layers.LayerTypeEthernet)
-	packets := src.Packets()
-	for {
+	// Close the socket when ctx is cancelled so ReadPacketData unblocks
+	// cleanly without leaking a background reader goroutine.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
 		select {
 		case <-ctx.Done():
+			closeHandle()
+		case <-done:
+		}
+	}()
+
+	for {
+		data, ci, err := handle.ReadPacketData()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		ts := float64(ci.Timestamp.UnixNano()) / 1_000_000_000.0
+		parsed := pc.parsePacket(data, ts)
+		if !cb(parsed) {
 			return nil
-		case packet, ok := <-packets:
-			if !ok {
-				return nil
-			}
-			ts := float64(packet.Metadata().Timestamp.UnixNano()) / 1_000_000_000.0
-			parsed := pc.parsePacket(packet.Data(), ts)
-			if !cb(parsed) {
-				return nil
-			}
 		}
 	}
 }

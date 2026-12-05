@@ -21,6 +21,7 @@ import (
 	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/reporter"
 	"github.com/loudmumble/lamprey/pkg/scanner"
+	"github.com/loudmumble/lamprey/pkg/target"
 	"github.com/loudmumble/lamprey/pkg/tls"
 )
 
@@ -28,6 +29,38 @@ func isDNSPort(p int) bool { return p == 53 }
 
 // collectDNSThreats parses DNS over UDP/53 and TCP/53 and runs tunneling/DGA
 // heuristics, returning report items.
+// collectDoH flags TLS/HTTPS flows targeting known public DNS-over-HTTPS resolvers.
+func collectDoH(tlsItems []reporter.SummaryItem, packets []*capture.ParsedPacket) []reporter.SummaryItem {
+	var items []reporter.SummaryItem
+	seen := map[string]bool{}
+	add := func(f *dns.Finding) {
+		key := string(f.Type) + "|" + f.Domain
+		if !seen[key] {
+			seen[key] = true
+			items = append(items, f)
+		}
+	}
+	for _, ti := range tlsItems {
+		s := ti.Summary()
+		dstIP, _ := s["dst_ip"].(string)
+		sni, _ := s["sni"].(string)
+		if f, ok := dns.CheckDoH(dstIP, 443, sni); ok {
+			add(f)
+		}
+	}
+	for _, p := range packets {
+		if p.IP == nil {
+			continue
+		}
+		if _, dp, ok := p.L4Ports(); ok && dp == 443 {
+			if f, ok := dns.CheckDoH(p.IP.DstIP, dp, ""); ok {
+				add(f)
+			}
+		}
+	}
+	return items
+}
+
 func collectDNSThreats(packets []*capture.ParsedPacket) []reporter.SummaryItem {
 	det := dns.NewDetector()
 	var items []reporter.SummaryItem
@@ -185,8 +218,9 @@ func collectFlows(packets []*capture.ParsedPacket) []reporter.SummaryItem {
 	return items
 }
 
-// collectIOC matches host IPs and DNS query names against an IOC database.
-func collectIOC(db *ioc.DB, packets []*capture.ParsedPacket) []reporter.SummaryItem {
+// collectIOC matches host IPs, DNS query names, passive-DNS IPs, and TLS
+// JA3/JA4 fingerprints against an IOC database.
+func collectIOC(db *ioc.DB, packets []*capture.ParsedPacket, tlsItems []reporter.SummaryItem) []reporter.SummaryItem {
 	var items []reporter.SummaryItem
 	seen := map[string]bool{}
 	add := func(m ioc.Match) {
@@ -194,6 +228,19 @@ func collectIOC(db *ioc.DB, packets []*capture.ParsedPacket) []reporter.SummaryI
 		if !seen[key] {
 			seen[key] = true
 			items = append(items, m)
+		}
+	}
+	for _, ti := range tlsItems {
+		s := ti.Summary()
+		if ja3, ok := s["ja3"].(string); ok && ja3 != "" {
+			if m, ok := db.MatchJA3(ja3); ok {
+				add(m)
+			}
+		}
+		if ja4, ok := s["ja4"].(string); ok && ja4 != "" {
+			if m, ok := db.MatchJA4(ja4); ok {
+				add(m)
+			}
 		}
 	}
 	for _, p := range packets {
@@ -308,6 +355,8 @@ var alertCategories = map[string]string{
 	"DNS Threats":           "dns",
 	"IDS Signature Matches": "ids",
 	"IOC Matches":           "ioc",
+	"ML Anomalies":          "ml_anomaly",
+	"TLS Certificates":      "tls_cert",
 }
 
 func asString(v interface{}) string {
@@ -519,7 +568,10 @@ func (r mlRow) Summary() map[string]interface{} { return r.m }
 func collectMLAnomalies(packets []*capture.ParsedPacket, topN int) []reporter.SummaryItem {
 	tr := flow.NewTracker()
 	tr.AddMany(packets)
-	flows := tr.Flows()
+	return collectMLAnomaliesFromFlows(tr.Flows(), topN)
+}
+
+func collectMLAnomaliesFromFlows(flows []*flow.Flow, topN int) []reporter.SummaryItem {
 	if len(flows) < 8 { // too few samples for meaningful unsupervised scoring
 		return nil
 	}
@@ -547,9 +599,48 @@ func collectMLAnomalies(packets []*capture.ParsedPacket, topN int) []reporter.Su
 			"proto":    f.Proto,
 			"bytes":    f.Bytes(),
 			"packets":  f.Packets(),
-			"score":    int(s.Score*1000) / 1000.0,
+			"score":    float64(int(s.Score*1000)) / 1000.0,
 			"severity": sev,
 		}})
 	}
 	return items
+}
+
+func buildSessionPayload(packetCount, findingsCount, sectionsCount int, hosts []*target.HostProfile, tlsItems []reporter.SummaryItem) map[string]interface{} {
+	hostSet := map[string]bool{}
+	portSet := map[string]bool{}
+	for _, h := range hosts {
+		hostSet[h.IP] = true
+		for p := range h.Services {
+			portSet[fmt.Sprintf("%s:%d", h.IP, p)] = true
+		}
+	}
+	ja3Set := map[string]bool{}
+	ja4Set := map[string]bool{}
+	for _, ti := range tlsItems {
+		s := ti.Summary()
+		if v, ok := s["ja3"].(string); ok && v != "" {
+			ja3Set[v] = true
+		}
+		if v, ok := s["ja4"].(string); ok && v != "" {
+			ja4Set[v] = true
+		}
+	}
+	toSorted := func(m map[string]bool) []string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+	return map[string]interface{}{
+		"packets":    packetCount,
+		"findings":   findingsCount,
+		"sections":   sectionsCount,
+		"hosts":      toSorted(hostSet),
+		"open_ports": toSorted(portSet),
+		"ja3":        toSorted(ja3Set),
+		"ja4":        toSorted(ja4Set),
+	}
 }

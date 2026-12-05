@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/loudmumble/lamprey/pkg/alert"
@@ -11,19 +12,28 @@ import (
 	"github.com/loudmumble/lamprey/pkg/detector"
 	"github.com/loudmumble/lamprey/pkg/dissector"
 	"github.com/loudmumble/lamprey/pkg/dns"
+	"github.com/loudmumble/lamprey/pkg/httpx"
+	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/scanner"
+	"github.com/loudmumble/lamprey/pkg/tls"
 )
 
-// liveEngine runs the per-packet detection pipeline (dissection, credentials,
-// IDS, DNS tunneling/DGA, statistical + ARP/ICMP anomalies) over a live or
-// replayed stream and emits findings to alert sinks. It is single-goroutine by
-// contract (driven from one capture callback).
+const (
+	liveReassemblyIdleSec    = 10.0
+	liveReassemblyFlushBytes = 64 * 1024 // 64 KiB
+)
+
+// liveEngine runs the per-packet AND windowed TCP-reassembled detection
+// pipeline (dissection, credentials, IDS, HTTP de-chunk/decompress, TLS cert
+// warnings, DNS tunneling/DGA, statistical + ARP/ICMP/beacon anomalies) over
+// a live or replayed stream and emits findings to alert sinks.
 type liveEngine struct {
 	diss   *dissector.ProtocolDissector
 	det    *detector.CredentialDetector
 	sc     *scanner.Scanner
 	ad     *anomaly.AnomalyDetector
 	dnsDet *dns.Detector
+	re     *reassembly.StreamReassembler
 	sinks  []alert.Sink
 }
 
@@ -35,14 +45,84 @@ func newLiveEngine(sinks []alert.Sink, rulesFile string, threshold float64) (*li
 	if threshold <= 0 {
 		threshold = 2.0
 	}
+	re := reassembly.New()
+	re.MaxStreams = 4096
+	re.MaxStreamBytes = 256 * 1024 // 256 KiB cap per live half-stream
 	return &liveEngine{
 		diss:   dissector.NewProtocolDissector(true),
 		det:    detector.NewCredentialDetector(true),
 		sc:     sc,
 		ad:     anomaly.NewAnomalyDetector(threshold),
 		dnsDet: dns.NewDetector(),
+		re:     re,
 		sinks:  sinks,
 	}, nil
+}
+
+// inspectStream runs credential, IDS, HTTP decoded-body, and TLS certificate
+// inspection on a flushed live TCP stream.
+func (e *liveEngine) inspectStream(s *reassembly.ReassembledStream, now time.Time) []alert.Event {
+	var events []alert.Event
+	if len(s.Data) == 0 {
+		return events
+	}
+	// 1. Credentials across reassembled TCP segments
+	for _, f := range e.det.ScanPayload(s.Data) {
+		events = append(events, alert.Event{
+			Time: now, Category: "credential", Severity: string(f.Severity),
+			Name: string(f.CredentialType), Message: "stream credential leak: " + string(f.CredentialType),
+			Src: s.SrcIP, Dst: s.DstIP,
+		})
+	}
+	// 2. IDS signatures across reassembled TCP segments
+	for _, f := range e.sc.ScanPayload(s.Data) {
+		events = append(events, alert.Event{
+			Time: now, Category: "ids", Severity: f.Severity,
+			Name: f.SignatureName, Message: f.Description, Src: s.SrcIP, Dst: s.DstIP,
+		})
+	}
+	// 3. HTTP decoded bodies (chunked / gzip / zlib deflate)
+	for _, m := range httpx.Parse(s.Data) {
+		if !m.Decoded || len(m.Body) == 0 {
+			continue
+		}
+		for _, f := range e.det.ScanPayload(m.Body) {
+			events = append(events, alert.Event{
+				Time: now, Category: "credential", Severity: string(f.Severity),
+				Name: string(f.CredentialType), Message: "HTTP decoded body credential leak: " + string(f.CredentialType),
+				Src: s.SrcIP, Dst: s.DstIP,
+			})
+		}
+		for _, f := range e.sc.ScanPayload(m.Body) {
+			events = append(events, alert.Event{
+				Time: now, Category: "ids", Severity: f.Severity,
+				Name: f.SignatureName, Message: "HTTP decoded body: " + f.Description,
+				Src: s.SrcIP, Dst: s.DstIP,
+			})
+		}
+	}
+	// 4. TLS certificate warnings
+	if tls.IsHandshake(s.Data) {
+		if ci, err := tls.ParseCertificate(s.Data); err == nil && len(ci.Warnings) > 0 {
+			events = append(events, alert.Event{
+				Time: now, Category: "tls_cert", Severity: "medium",
+				Name: "tls_cert_warning", Message: strings.Join(ci.Warnings, "; "),
+				Src: s.SrcIP, Dst: s.DstIP,
+			})
+		}
+	}
+	return events
+}
+
+// flush drains all remaining buffered TCP streams on shutdown and emits any findings.
+func (e *liveEngine) flush() []alert.Event {
+	now := time.Now()
+	var events []alert.Event
+	for _, s := range e.re.FlushAll() {
+		events = append(events, e.inspectStream(s, now)...)
+	}
+	e.emitAll(events)
+	return events
 }
 
 // process runs the pipeline and emits findings to the configured sinks.
@@ -88,6 +168,14 @@ func (e *liveEngine) detect(p *capture.ParsedPacket) (string, []alert.Event) {
 			})
 		}
 	}
+	// Windowed TCP reassembly: catch split-segment credentials, decoded HTTP
+	// bodies, and TLS certificate warnings in live traffic.
+	if p.TCP != nil && e.re != nil {
+		e.re.AddPacket(p)
+		for _, s := range e.re.FlushReady(p.Timestamp, liveReassemblyIdleSec, liveReassemblyFlushBytes) {
+			events = append(events, e.inspectStream(s, now)...)
+		}
+	}
 	// DNS tunneling / DGA on UDP/TCP 53.
 	if sp, dp, ok := p.L4Ports(); ok && (sp == 53 || dp == 53) && len(p.Payload) > 0 {
 		payload := p.Payload
@@ -128,21 +216,53 @@ func severityForScore(score float64) string {
 	}
 }
 
-// buildAlertSinks constructs sinks from CLI options (file + webhook). A nil
-// slice means "no alerting".
+func validAlertFormat(f string) bool {
+	switch strings.ToLower(strings.TrimSpace(f)) {
+	case "", "jsonl", "cef", "leef", "syslog":
+		return true
+	}
+	return false
+}
+
+// buildAlertSinks constructs sinks from CLI options (file + webhook), wrapped
+// in AsyncSink for non-blocking delivery, retry, and optional deduplication.
 func buildAlertSinks(alertFile, alertFormat, alertWebhook string) ([]alert.Sink, func(), error) {
+	return buildAlertSinksWithDedup(alertFile, alertFormat, alertWebhook, 0)
+}
+
+func buildAlertSinksWithDedup(alertFile, alertFormat, alertWebhook string, dedupWindow time.Duration) ([]alert.Sink, func(), error) {
+	if !validAlertFormat(alertFormat) {
+		return nil, func() {}, fmt.Errorf("invalid --alert-format %q (use jsonl, cef, leef, syslog)", alertFormat)
+	}
 	var sinks []alert.Sink
-	cleanup := func() {}
+	var cleanups []func()
 	if alertFile != "" {
-		f, err := os.OpenFile(alertFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := os.OpenFile(alertFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
-			return nil, cleanup, fmt.Errorf("open alert file: %w", err)
+			return nil, func() {}, fmt.Errorf("open alert file: %w", err)
 		}
-		cleanup = func() { f.Close() }
-		sinks = append(sinks, &alert.WriterSink{W: f, Format: alertFormat})
+		as := alert.NewAsyncSink(&alert.WriterSink{W: f, Format: alertFormat}, alert.AsyncConfig{
+			DedupWindow: dedupWindow,
+			MaxRetries:  1,
+		})
+		cleanups = append(cleanups, func() {
+			as.Close()
+			_ = f.Close()
+		})
+		sinks = append(sinks, as)
 	}
 	if alertWebhook != "" {
-		sinks = append(sinks, alert.NewWebhookSink(alertWebhook))
+		as := alert.NewAsyncSink(alert.NewWebhookSink(alertWebhook), alert.AsyncConfig{
+			DedupWindow: dedupWindow,
+			MaxRetries:  3,
+		})
+		cleanups = append(cleanups, as.Close)
+		sinks = append(sinks, as)
+	}
+	cleanup := func() {
+		for _, fn := range cleanups {
+			fn()
+		}
 	}
 	return sinks, cleanup, nil
 }

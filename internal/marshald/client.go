@@ -1,4 +1,4 @@
-// Package marshald provides a client for registering Athena with the Marshald agent marketplace.
+// Package marshald provides a client for registering Lamprey with the Marshald agent registry.
 package marshald
 
 import (
@@ -29,14 +29,19 @@ func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 		return nil
 	}
 	return &Client{
-		marshaldURL:   marshaldURL,
-		dataDir:    dataDir,
-		listenAddr: listenAddr,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		marshaldURL: marshaldURL,
+		dataDir:     dataDir,
+		listenAddr:  listenAddr,
+		httpClient: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return fmt.Errorf("marshald: redirects are disabled")
+			},
+		},
 	}
 }
 
-// Register checks if Athena is already registered in Marshald, and if not,
+// Register checks if Lamprey is already registered in Marshald, and if not,
 // registers it with a fresh Ed25519 keypair. Fire-and-forget: errors are
 // logged but never fatal.
 func (c *Client) Register() {
@@ -73,15 +78,15 @@ func (c *Client) Register() {
 
 	body := map[string]interface{}{
 		"name":        name,
-		"description": "Credential harvesting and persistence engine",
+		"description": "Real-time network traffic analysis and Intrusion Detection System (IDS)",
 		"capabilities": []map[string]string{
-			{"name": "credential-harvesting", "description": "Harvest credentials from multiple sources"},
-			{"name": "persistence", "description": "Maintain persistent access and credential storage"},
-			{"name": "credential-analysis", "description": "Analyze credential strength and exposure"},
+			{"name": "traffic-analysis", "description": "Dissect PCAP/PCAPNG and live network traffic"},
+			{"name": "ids-scanning", "description": "Detect threats with Aho-Corasick and Suricata-subset IDS rules"},
+			{"name": "credential-leak-detection", "description": "Detect cleartext credential leaks in network payloads"},
 		},
-		"skills":       []string{"credentials", "harvesting", "persistence", "analysis"},
+		"skills":       []string{"pcap-analysis", "ids", "dns-tls-inspection", "anomaly-detection"},
 		"endpoint":     endpoint,
-		"protocols":    []string{"rest"},
+		"protocols":    []string{"mcp", "websocket"},
 		"owner":        owner,
 		"input_modes":  []string{"application/json", "text/plain"},
 		"output_modes": []string{"application/json"},
@@ -101,7 +106,7 @@ func (c *Client) Register() {
 		return
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 
 	if resp.StatusCode == http.StatusCreated {
 		slog.Info("lamprey registered in marshald")
@@ -168,6 +173,9 @@ func (c *Client) loadOrCreateKeyPair() (pubHex, privHex string, err error) {
 		"public_key":  pubHex,
 		"private_key": privHex,
 	})
+	if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
+		slog.Warn("marshald: could not create data directory", "err", err)
+	}
 	if writeErr := os.WriteFile(keyFile, kpJSON, 0o600); writeErr != nil {
 		slog.Warn("marshald: could not persist keypair", "err", writeErr)
 	}

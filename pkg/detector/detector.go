@@ -8,6 +8,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/loudmumble/lamprey/pkg/capture"
 )
@@ -113,17 +114,17 @@ var patterns = []patternDef{
 	{re: regexp.MustCompile(`(?i)Authorization:\s*Bearer\s+([A-Za-z0-9\-._~+/]+=*)`), credType: TypeBearerToken},
 	{re: regexp.MustCompile(`(?i)Authorization:\s*Basic\s+([A-Za-z0-9+/]+=*)`), credType: TypeBasicAuth},
 	{re: regexp.MustCompile(`(?i)(?:api[_-]?key|apikey)\s*[=:]\s*([^\s&;"']{8,})`), credType: TypeAPIKey},
-	{re: regexp.MustCompile(`(?i)(?:Set-Cookie|Cookie):\s*(?:session|sid|token|auth)\s*=\s*([^\s;]{8,})`), credType: TypeCookieSession},
+	{re: regexp.MustCompile(`(?i)(?:Set-Cookie|Cookie):[^\r\n]*?(?:^|[\s;])(?:session|sid|token|auth)\s*=\s*([^\s;]{8,})`), credType: TypeCookieSession},
 	{re: regexp.MustCompile(`(AKIA[0-9A-Z]{16})`), credType: TypeAWSKey, validate: validAWSKey},
 	{re: regexp.MustCompile(`(?i)-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|DSA\s+)?PRIVATE\s+KEY-----`), credType: TypePrivateKey},
-	{re: regexp.MustCompile(`(?i)(?:postgres|mysql|mongodb)://\S+:\S+@\S+`), credType: TypeDatabaseURI},
+	{re: regexp.MustCompile(`(?i)(?:postgres|mysql|mongodb)://[^\s/@:]+:[^\s/@]+@[^\s/]+`), credType: TypeDatabaseURI},
 	// High-precision provider/token formats (low false-positive rate).
 	{re: regexp.MustCompile(`(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})`), credType: TypeJWT, validate: validJWT},
 	{re: regexp.MustCompile(`(NTLMSSP\x00)`), credType: TypeNTLM},
-	{re: regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9]{36})`), credType: TypeGitHubToken},
+	{re: regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})`), credType: TypeGitHubToken},
 	{re: regexp.MustCompile(`(xox[baprs]-[A-Za-z0-9-]{10,48})`), credType: TypeSlackToken},
 	{re: regexp.MustCompile(`(AIza[0-9A-Za-z_-]{35})`), credType: TypeGoogleAPIKey},
-	{re: regexp.MustCompile(`(sk_live_[0-9a-zA-Z]{24})`), credType: TypeStripeKey},
+	{re: regexp.MustCompile(`((?:sk|rk)_live_[0-9a-zA-Z]{24,})`), credType: TypeStripeKey},
 	{re: regexp.MustCompile(`(https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,})`), credType: TypeSlackWebhook},
 	// Generic catch-all, gated by entropy to reduce noise.
 	{re: regexp.MustCompile(`(?i)(?:secret|token|access_token)\s*[=:]\s*([^\s&;"']{8,})`), credType: TypeGenericSecret, validate: highEntropy},
@@ -174,10 +175,19 @@ func shannonEntropy(s string) float64 {
 	return ent
 }
 
-// Redact redacts a string, keeping only the first `keep` characters.
+// Redact redacts a string, keeping at most `keep` leading characters.
+// When len(value) <= keep, the entire value is masked so short secrets are
+// never emitted in plaintext.
 func Redact(value string, keep int) string {
-	if len(value) <= keep {
-		return value
+	if len(value) == 0 {
+		return ""
+	}
+	if keep <= 0 || len(value) <= keep {
+		stars := len(value)
+		if stars > 12 {
+			stars = 12
+		}
+		return strings.Repeat("*", stars)
 	}
 	stars := len(value) - keep
 	if stars > 12 {
@@ -186,9 +196,15 @@ func Redact(value string, keep int) string {
 	return value[:keep] + strings.Repeat("*", stars)
 }
 
+// DefaultMaxFindings caps stored findings when MaxFindings is not set (0 uses
+// DefaultMaxFindings) to prevent unbounded memory growth during live capture.
+const DefaultMaxFindings = 100_000
+
 // CredentialDetector detects credentials and sensitive data in packet payloads.
 type CredentialDetector struct {
+	mu            sync.Mutex
 	RedactEnabled bool
+	MaxFindings   int
 	Findings      []*CredentialFinding
 }
 
@@ -196,6 +212,7 @@ type CredentialDetector struct {
 func NewCredentialDetector(redact bool) *CredentialDetector {
 	return &CredentialDetector{
 		RedactEnabled: redact,
+		MaxFindings:   DefaultMaxFindings,
 		Findings:      nil,
 	}
 }
@@ -208,21 +225,21 @@ func (d *CredentialDetector) ScanPayload(payload []byte) []*CredentialFinding {
 	for _, p := range patterns {
 		matches := p.re.FindAllStringSubmatchIndex(text, -1)
 		for _, loc := range matches {
-			var matchedStr string
+			valStart, valEnd := loc[0], loc[1]
 			if len(loc) >= 4 && loc[2] >= 0 {
 				// Has a capture group
-				matchedStr = text[loc[2]:loc[3]]
-			} else {
-				matchedStr = text[loc[0]:loc[1]]
+				valStart, valEnd = loc[2], loc[3]
 			}
+			rawSecret := text[valStart:valEnd]
 
 			// Apply per-pattern validation before redaction.
-			if p.validate != nil && !p.validate(matchedStr) {
+			if p.validate != nil && !p.validate(rawSecret) {
 				continue
 			}
 
+			matchedStr := rawSecret
 			if d.RedactEnabled {
-				matchedStr = Redact(matchedStr, 4)
+				matchedStr = Redact(rawSecret, 4)
 			}
 
 			contextStart := loc[0] - 20
@@ -233,16 +250,22 @@ func (d *CredentialDetector) ScanPayload(payload []byte) []*CredentialFinding {
 			if contextEnd > len(text) {
 				contextEnd = len(text)
 			}
-			contextRaw := text[contextStart:contextEnd]
+			var contextOut string
 			if d.RedactEnabled {
-				contextRaw = Redact(contextRaw, 10)
+				// Replace the secret span inside the context window with its
+				// redacted value so secrets near offset 0 cannot leak.
+				prefix := text[contextStart:valStart]
+				suffix := text[valEnd:contextEnd]
+				contextOut = prefix + matchedStr + suffix
+			} else {
+				contextOut = text[contextStart:contextEnd]
 			}
 
 			finding := &CredentialFinding{
 				CredentialType: p.credType,
 				Severity:       SeverityMap[p.credType],
 				MatchedValue:   matchedStr,
-				Context:        contextRaw,
+				Context:        contextOut,
 			}
 			results = append(results, finding)
 		}
@@ -265,13 +288,24 @@ func (d *CredentialDetector) ScanPacket(packet *capture.ParsedPacket) []*Credent
 			f.SrcIP = packet.IP.SrcIP
 			f.DstIP = packet.IP.DstIP
 		}
-		if packet.TCP != nil {
-			f.SrcPort = packet.TCP.SrcPort
-			f.DstPort = packet.TCP.DstPort
+		if sp, dp, ok := packet.L4Ports(); ok {
+			f.SrcPort = sp
+			f.DstPort = dp
 		}
 	}
 
-	d.Findings = append(d.Findings, findings...)
+	if len(findings) > 0 {
+		d.mu.Lock()
+		maxF := d.MaxFindings
+		if maxF <= 0 {
+			maxF = DefaultMaxFindings
+		}
+		d.Findings = append(d.Findings, findings...)
+		if len(d.Findings) > maxF {
+			d.Findings = d.Findings[len(d.Findings)-maxF:]
+		}
+		d.mu.Unlock()
+	}
 	return findings
 }
 
@@ -286,6 +320,8 @@ func (d *CredentialDetector) ScanMany(packets []*capture.ParsedPacket) []*Creden
 
 // GetFindings returns all accumulated findings.
 func (d *CredentialDetector) GetFindings() []*CredentialFinding {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	result := make([]*CredentialFinding, len(d.Findings))
 	copy(result, d.Findings)
 	return result
@@ -293,11 +329,15 @@ func (d *CredentialDetector) GetFindings() []*CredentialFinding {
 
 // Clear clears all accumulated findings.
 func (d *CredentialDetector) Clear() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.Findings = nil
 }
 
 // Stats returns finding statistics by type and severity.
 func (d *CredentialDetector) Stats() map[string]interface{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	byType := make(map[string]int)
 	bySeverity := make(map[string]int)
 	for _, f := range d.Findings {

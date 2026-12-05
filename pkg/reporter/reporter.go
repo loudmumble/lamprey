@@ -3,9 +3,11 @@
 package reporter
 
 import (
+	"bytes"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"html/template"
 	"sort"
 	"strings"
 	"time"
@@ -280,9 +282,25 @@ func (r *TrafficReporter) Render(report *TrafficReport) string {
 func (r *TrafficReporter) renderJSON(report *TrafficReport) string {
 	data, err := json.MarshalIndent(report.ToDict(), "", "  ")
 	if err != nil {
-		return fmt.Sprintf(`{"error": "%s"}`, err.Error())
+		b, _ := json.Marshal(map[string]string{"error": err.Error()})
+		return string(b)
 	}
 	return string(data)
+}
+
+func escapeMarkdownCell(s string) string {
+	return strings.NewReplacer("|", `\|`, "\r\n", " ", "\n", " ", "\r", " ").Replace(s)
+}
+
+func sanitizeCSVCell(s string) string {
+	if len(s) == 0 {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
 }
 
 func (r *TrafficReporter) renderMarkdown(report *TrafficReport) string {
@@ -301,10 +319,11 @@ func (r *TrafficReporter) renderMarkdown(report *TrafficReport) string {
 		lines = append(lines, "")
 
 		if len(section.Data) > 0 {
-			headers := make([]string, 0)
+			headers := make([]string, 0, len(section.Data[0]))
 			for k := range section.Data[0] {
 				headers = append(headers, k)
 			}
+			sort.Strings(headers)
 			lines = append(lines, "| "+strings.Join(headers, " | ")+" |")
 			dashes := make([]string, len(headers))
 			for i := range dashes {
@@ -314,7 +333,7 @@ func (r *TrafficReporter) renderMarkdown(report *TrafficReport) string {
 			for _, row := range section.Data {
 				vals := make([]string, len(headers))
 				for i, h := range headers {
-					vals[i] = fmt.Sprintf("%v", row[h])
+					vals[i] = escapeMarkdownCell(fmt.Sprintf("%v", row[h]))
 				}
 				lines = append(lines, "| "+strings.Join(vals, " | ")+" |")
 			}
@@ -332,15 +351,16 @@ func (r *TrafficReporter) renderCSV(report *TrafficReport) string {
 	for _, section := range report.Sections {
 		writer.Write([]string{fmt.Sprintf("# %s", section.Title)})
 		if len(section.Data) > 0 {
-			headers := make([]string, 0)
+			headers := make([]string, 0, len(section.Data[0]))
 			for k := range section.Data[0] {
 				headers = append(headers, k)
 			}
+			sort.Strings(headers)
 			writer.Write(headers)
 			for _, row := range section.Data {
 				vals := make([]string, len(headers))
 				for i, h := range headers {
-					vals[i] = fmt.Sprintf("%v", row[h])
+					vals[i] = sanitizeCSVCell(fmt.Sprintf("%v", row[h]))
 				}
 				writer.Write(vals)
 			}
@@ -354,7 +374,7 @@ func (r *TrafficReporter) renderCSV(report *TrafficReport) string {
 func (r *TrafficReporter) renderYAML(report *TrafficReport) string {
 	data, err := yaml.Marshal(report.ToDict())
 	if err != nil {
-		return fmt.Sprintf("error: %s", err.Error())
+		return fmt.Sprintf("error: %q", err.Error())
 	}
 	return string(data)
 }
@@ -371,33 +391,73 @@ func severityToSARIFLevel(sev string) string {
 	}
 }
 
+func sarifRuleID(title string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(title), " ", "-"))
+}
+
 // renderSARIF emits a SARIF 2.1.0 log. Each finding-bearing section row becomes
 // a result; this enables ingestion by code-scanning/CI tooling.
 func (r *TrafficReporter) renderSARIF(report *TrafficReport) string {
 	type sarifMessage struct {
 		Text string `json:"text"`
 	}
-	type sarifResult struct {
-		RuleID  string       `json:"ruleId"`
-		Level   string       `json:"level"`
-		Message sarifMessage `json:"message"`
+	type sarifArtifactLocation struct {
+		URI string `json:"uri"`
 	}
-	var results []sarifResult
+	type sarifPhysicalLocation struct {
+		ArtifactLocation sarifArtifactLocation `json:"artifactLocation"`
+	}
+	type sarifLocation struct {
+		PhysicalLocation sarifPhysicalLocation `json:"physicalLocation"`
+	}
+	type sarifResult struct {
+		RuleID    string          `json:"ruleId"`
+		Level     string          `json:"level"`
+		Message   sarifMessage    `json:"message"`
+		Locations []sarifLocation `json:"locations,omitempty"`
+	}
+	type sarifRule struct {
+		ID               string       `json:"id"`
+		Name             string       `json:"name"`
+		ShortDescription sarifMessage `json:"shortDescription"`
+	}
+
+	results := make([]sarifResult, 0)
+	rules := make([]sarifRule, 0)
+	seenRules := make(map[string]bool)
 	finding := map[string]bool{
 		"Credential Detections": true, "Anomalies": true, "DNS Threats": true,
 		"IDS Signature Matches": true, "IOC Matches": true,
+		"TLS Certificates": true, "ML Anomalies": true,
 	}
 	for _, s := range report.Sections {
 		if !finding[s.Title] {
 			continue
 		}
+		ruleID := sarifRuleID(s.Title)
 		for _, row := range s.Data {
+			if !seenRules[ruleID] {
+				seenRules[ruleID] = true
+				rules = append(rules, sarifRule{
+					ID:               ruleID,
+					Name:             s.Title,
+					ShortDescription: sarifMessage{Text: s.Title},
+				})
+			}
 			sev, _ := row["severity"].(string)
-			results = append(results, sarifResult{
-				RuleID:  s.Title,
+			res := sarifResult{
+				RuleID:  ruleID,
 				Level:   severityToSARIFLevel(sev),
 				Message: sarifMessage{Text: rowToText(s.Title, row)},
-			})
+			}
+			if src, ok := row["src_ip"].(string); ok && src != "" {
+				res.Locations = []sarifLocation{{
+					PhysicalLocation: sarifPhysicalLocation{
+						ArtifactLocation: sarifArtifactLocation{URI: "network://" + src},
+					},
+				}}
+			}
+			results = append(results, res)
 		}
 	}
 	doc := map[string]interface{}{
@@ -408,7 +468,7 @@ func (r *TrafficReporter) renderSARIF(report *TrafficReport) string {
 				"driver": map[string]interface{}{
 					"name":           "lamprey",
 					"informationUri": "https://gitlab.com/loudmumble/lamprey",
-					"rules":          []interface{}{},
+					"rules":          rules,
 				},
 			},
 			"results": results,
@@ -416,7 +476,8 @@ func (r *TrafficReporter) renderSARIF(report *TrafficReport) string {
 	}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
-		return fmt.Sprintf(`{"error": %q}`, err.Error())
+		b, _ := json.Marshal(map[string]string{"error": err.Error()})
+		return string(b)
 	}
 	return string(data)
 }
@@ -434,53 +495,54 @@ func rowToText(title string, row map[string]interface{}) string {
 	return strings.Join(parts, " ")
 }
 
-// renderHTML emits a self-contained HTML report.
-func (r *TrafficReporter) renderHTML(report *TrafficReport) string {
-	var b strings.Builder
-	esc := htmlEscape
-	b.WriteString("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">")
-	b.WriteString("<title>" + esc(report.Title) + "</title>")
-	b.WriteString("<style>body{font-family:system-ui,sans-serif;margin:2rem;background:#0b0e14;color:#d7dce5}")
-	b.WriteString("h1{color:#7aa2f7}h2{color:#9ece6a;border-bottom:1px solid #2a2f3a;padding-bottom:.2rem}")
-	b.WriteString("table{border-collapse:collapse;width:100%;margin:.5rem 0 1.5rem}")
-	b.WriteString("th,td{border:1px solid #2a2f3a;padding:.35rem .6rem;text-align:left;font-size:.9rem}")
-	b.WriteString("th{background:#161b24}.muted{color:#8b94a6}</style></head><body>")
-	b.WriteString("<h1>" + esc(report.Title) + "</h1>")
-	b.WriteString(fmt.Sprintf("<p class=muted>Generated %s &middot; %d packets &middot; %.2fs</p>",
-		esc(report.GeneratedAt), report.PacketCount, report.DurationSeconds))
-
-	for _, s := range report.Sections {
-		b.WriteString("<h2>" + esc(s.Title) + "</h2>")
-		if s.Summary != "" {
-			b.WriteString("<p class=muted>" + esc(s.Summary) + "</p>")
-		}
-		if len(s.Data) == 0 {
-			continue
-		}
-		headers := make([]string, 0, len(s.Data[0]))
-		for k := range s.Data[0] {
-			headers = append(headers, k)
-		}
-		sort.Strings(headers)
-		b.WriteString("<table><tr>")
-		for _, h := range headers {
-			b.WriteString("<th>" + esc(h) + "</th>")
-		}
-		b.WriteString("</tr>")
-		for _, row := range s.Data {
-			b.WriteString("<tr>")
-			for _, h := range headers {
-				b.WriteString("<td>" + esc(fmt.Sprintf("%v", row[h])) + "</td>")
-			}
-			b.WriteString("</tr>")
-		}
-		b.WriteString("</table>")
-	}
-	b.WriteString("</body></html>")
-	return b.String()
+type htmlSectionView struct {
+	Title   string
+	Summary string
+	Headers []string
+	Rows    [][]string
 }
 
-func htmlEscape(s string) string {
-	replacer := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&#39;")
-	return replacer.Replace(s)
+type htmlReportView struct {
+	Title           string
+	GeneratedAt     string
+	PacketCount     int
+	DurationSeconds string
+	Sections        []htmlSectionView
+}
+
+var htmlReportTmpl = template.Must(template.New("report").Parse(`<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';"><title>{{.Title}}</title><style>body{font-family:system-ui,sans-serif;margin:2rem;background:#0b0e14;color:#d7dce5}h1{color:#7aa2f7}h2{color:#9ece6a;border-bottom:1px solid #2a2f3a;padding-bottom:.2rem}table{border-collapse:collapse;width:100%;margin:.5rem 0 1.5rem}th,td{border:1px solid #2a2f3a;padding:.35rem .6rem;text-align:left;font-size:.9rem}th{background:#161b24}.muted{color:#8b94a6}</style></head><body><h1>{{.Title}}</h1><p class="muted">Generated {{.GeneratedAt}} &middot; {{.PacketCount}} packets &middot; {{.DurationSeconds}}s</p>{{range .Sections}}<h2>{{.Title}}</h2>{{if .Summary}}<p class="muted">{{.Summary}}</p>{{end}}{{if .Headers}}<table><tr>{{range .Headers}}<th>{{.}}</th>{{end}}</tr>{{range .Rows}}<tr>{{range .}}<td>{{.}}</td>{{end}}</tr>{{end}}</table>{{end}}{{end}}</body></html>`))
+
+// renderHTML emits a self-contained HTML report using html/template with CSP.
+func (r *TrafficReporter) renderHTML(report *TrafficReport) string {
+	view := htmlReportView{
+		Title:           report.Title,
+		GeneratedAt:     report.GeneratedAt,
+		PacketCount:     report.PacketCount,
+		DurationSeconds: fmt.Sprintf("%.2f", report.DurationSeconds),
+	}
+	for _, s := range report.Sections {
+		sv := htmlSectionView{Title: s.Title, Summary: s.Summary}
+		if len(s.Data) > 0 {
+			headers := make([]string, 0, len(s.Data[0]))
+			for k := range s.Data[0] {
+				headers = append(headers, k)
+			}
+			sort.Strings(headers)
+			sv.Headers = headers
+			for _, row := range s.Data {
+				vals := make([]string, len(headers))
+				for i, h := range headers {
+					vals[i] = fmt.Sprintf("%v", row[h])
+				}
+				sv.Rows = append(sv.Rows, vals)
+			}
+		}
+		view.Sections = append(view.Sections, sv)
+	}
+	var buf bytes.Buffer
+	if err := htmlReportTmpl.Execute(&buf, view); err != nil {
+		return ""
+	}
+	return buf.String()
 }

@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -11,7 +14,7 @@ import (
 	"github.com/loudmumble/lamprey/internal/marshald"
 )
 
-var version = "0.3.0-beta.1"
+var version = "0.5.0-RC"
 
 var (
 	dwURL       string
@@ -21,40 +24,65 @@ var (
 	dataDir     string
 )
 
+func expandDataDir(dir string) string {
+	if dir == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, ".lamprey")
+		}
+		return ".lamprey"
+	}
+	if dir == "~" || strings.HasPrefix(dir, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, strings.TrimPrefix(dir, "~"))
+		}
+	}
+	return dir
+}
+
 var rootCmd = &cobra.Command{
 	Use:     "lamprey",
 	Short:   "Lamprey — Real-time network traffic analysis companion",
 	Version: version,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		ctx := context.Background()
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		resolvedDataDir := expandDataDir(dataDir)
 		if dwURL != "" {
-			svidDir := dataDir + "/svid"
+			svidDir := filepath.Join(resolvedDataDir, "svid")
 			var svid *darkwarden.SVID
 			var err error
 			svid, err = darkwarden.Load(svidDir)
 			if err != nil {
-				if dwToken == "" {
+				token := dwToken
+				if token == "" {
+					token = os.Getenv("DARKWARDEN_JOIN_TOKEN")
+				}
+				if token == "" {
 					return nil
 				}
 				trustCA := []byte(dwCA)
 				if len(trustCA) == 0 {
-					caPath := dataDir + "/ca.pem"
+					caPath := filepath.Join(resolvedDataDir, "ca.pem")
 					if trustCA, err = os.ReadFile(caPath); err != nil {
 						return fmt.Errorf("darkwarden: no CA: %w", err)
 					}
 				}
-				svid, err = darkwarden.Enroll(ctx, dwURL, dwToken, trustCA)
+				svid, err = darkwarden.Enroll(ctx, dwURL, token, trustCA)
 				if err != nil {
 					return fmt.Errorf("darkwarden enroll: %w", err)
 				}
-				svid.Save(svidDir)
+				if err := svid.Save(svidDir); err != nil {
+					return fmt.Errorf("darkwarden save SVID: %w", err)
+				}
 			}
 			go func() {
-				darkwarden.AutoRenew(ctx, dwURL, svidDir, svid, 30*1000000000, nil)
+				_ = darkwarden.AutoRenew(ctx, dwURL, svidDir, svid, 30*time.Second, nil)
 			}()
 		}
 		if marshaldURL != "" {
-			client := marshald.NewClient(marshaldURL, dataDir, "")
+			client := marshald.NewClient(marshaldURL, resolvedDataDir, fmt.Sprintf(":%d", streamPort))
 			if client != nil {
 				go client.Register()
 			}
@@ -73,12 +101,9 @@ func Execute() {
 
 func init() {
 	rootCmd.SetVersionTemplate("lamprey version {{.Version}}\n")
-	rootCmd.PersistentFlags().StringVar(&dwURL, "dw-url", "", "Darkwarden authority URL")
-	rootCmd.PersistentFlags().StringVar(&dwToken, "dw-token", "", "Darkwarden join token")
+	rootCmd.PersistentFlags().StringVar(&dwURL, "dw-url", "", "Darkwarden authority HTTPS URL")
+	rootCmd.PersistentFlags().StringVar(&dwToken, "dw-token", "", "Darkwarden join token (prefer DARKWARDEN_JOIN_TOKEN env var)")
 	rootCmd.PersistentFlags().StringVar(&dwCA, "dw-ca", "", "Darkwarden CA PEM")
-	rootCmd.PersistentFlags().StringVar(&marshaldURL, "marshald-url", "", "Marshald URL")
-	rootCmd.PersistentFlags().StringVar(&dataDir, "data-dir", os.Getenv("LAMPREY_DATA_DIR"), "Data directory")
-	if dataDir == "" {
-		dataDir = "~/.lamprey"
-	}
+	rootCmd.PersistentFlags().StringVar(&marshaldURL, "marshald-url", "", "Marshald agent registry URL")
+	rootCmd.PersistentFlags().StringVar(&dataDir, "data-dir", os.Getenv("LAMPREY_DATA_DIR"), "Data directory (default ~/.lamprey)")
 }

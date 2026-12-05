@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
@@ -14,10 +15,13 @@ import (
 )
 
 var (
-	streamHost  string
-	streamPort  int
-	streamPcap  string
-	streamIface string
+	streamHost    string
+	streamPort    int
+	streamPcap    string
+	streamIface   string
+	streamToken   string
+	streamTLSCert string
+	streamTLSKey  string
 )
 
 var streamCmd = &cobra.Command{
@@ -28,45 +32,78 @@ var streamCmd = &cobra.Command{
 		"interface with --iface (Linux, requires CAP_NET_RAW).",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		w := cmd.OutOrStdout()
+		if streamPcap != "" && streamIface != "" {
+			return fmt.Errorf("specify either --pcap or --iface, not both")
+		}
 
 		server := stream.NewStreamServer(streamHost, streamPort)
+		tok := streamToken
+		if tok == "" {
+			tok = os.Getenv("LAMPREY_STREAM_TOKEN")
+		}
+		server.AuthToken = tok
+		server.TLSCertFile = streamTLSCert
+		server.TLSKeyFile = streamTLSKey
+
 		info := server.Start()
-		fmt.Fprintf(w, "Streaming server started on ws://%s:%v/ws\n", info["host"], info["port"])
+		if errMsg, ok := info["error"].(string); ok && errMsg != "" {
+			return fmt.Errorf("start stream server: %s", errMsg)
+		}
+		defer server.Stop()
+		scheme := "ws"
+		if streamTLSCert != "" && streamTLSKey != "" {
+			scheme = "wss"
+		}
+		fmt.Fprintf(w, "Streaming server started on %s://%s:%v/ws\n", scheme, info["host"], info["port"])
 
 		diss := dissector.NewProtocolDissector(true)
+		ctx, cancel := context.WithCancel(cmd.Context())
+		defer cancel()
 
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
+
+		var liveErrCh chan error
 		switch {
 		case streamPcap != "":
-			data, err := os.ReadFile(streamPcap)
-			if err != nil {
-				return fmt.Errorf("read PCAP: %w", err)
-			}
 			cap := capture.NewPacketCapture()
-			packets, err := cap.LoadPcapBytes(data)
+			packets, err := cap.LoadPcap(streamPcap)
 			if err != nil {
-				return fmt.Errorf("parse PCAP: %w", err)
+				return fmt.Errorf("read/parse PCAP: %w", err)
 			}
 			fmt.Fprintf(w, "Broadcasting %d packets from %s to connected clients.\n", len(packets), streamPcap)
 			feedPackets(server, diss, packets)
 			fmt.Fprintf(w, "Done broadcasting. Server still listening; Ctrl-C to stop.\n")
 		case streamIface != "":
 			fmt.Fprintf(w, "Live-streaming from %s. Ctrl-C to stop.\n", streamIface)
+			liveErrCh = make(chan error, 1)
 			cap := capture.NewPacketCapture()
 			go func() {
-				_ = cap.StartLiveCapture(streamIface, func(p *capture.ParsedPacket) {
+				liveErrCh <- cap.StartLiveCaptureCtx(ctx, streamIface, func(p *capture.ParsedPacket) bool {
 					broadcastPacket(server, diss, p)
+					return true
 				})
 			}()
 		default:
 			fmt.Fprintln(w, "No source (--pcap/--iface). Server idle; Ctrl-C to stop.")
 		}
 
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
+		if liveErrCh != nil {
+			select {
+			case <-sigCh:
+				cancel()
+				<-liveErrCh
+			case err := <-liveErrCh:
+				if err != nil {
+					return err
+				}
+			}
+		} else {
+			<-sigCh
+		}
 
 		fmt.Fprintln(w, "\nShutting down...")
-		server.Stop()
 		return nil
 	},
 }
@@ -105,5 +142,8 @@ func init() {
 	streamCmd.Flags().IntVar(&streamPort, "port", 8765, "WebSocket bind port")
 	streamCmd.Flags().StringVar(&streamPcap, "pcap", "", "Replay a PCAP file as analysis events")
 	streamCmd.Flags().StringVar(&streamIface, "iface", "", "Live-capture an interface and stream events (Linux)")
+	streamCmd.Flags().StringVar(&streamToken, "token", "", "Bearer token required on /ws connections (or LAMPREY_STREAM_TOKEN env var)")
+	streamCmd.Flags().StringVar(&streamTLSCert, "tls-cert", "", "TLS certificate PEM file (enables wss://)")
+	streamCmd.Flags().StringVar(&streamTLSKey, "tls-key", "", "TLS private key PEM file (enables wss://)")
 	rootCmd.AddCommand(streamCmd)
 }

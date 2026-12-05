@@ -51,6 +51,7 @@ type Scanner struct {
 	mu         sync.RWMutex
 
 	dirty  bool
+	hasCI  bool
 	csAuto *automaton // case-sensitive patterns
 	ciAuto *automaton // case-insensitive patterns (built on lowercased bytes)
 }
@@ -99,12 +100,14 @@ func toLower(b []byte) []byte {
 func (s *Scanner) rebuild() {
 	cs := newAutomaton()
 	ci := newAutomaton()
+	hasCI := false
 	for i, sig := range s.Signatures {
 		if len(sig.Pattern) == 0 {
 			continue
 		}
 		if sig.Nocase {
 			ci.add(toLower(sig.Pattern), i)
+			hasCI = true
 		} else {
 			cs.add(sig.Pattern, i)
 		}
@@ -113,6 +116,7 @@ func (s *Scanner) rebuild() {
 	ci.build()
 	s.csAuto = cs
 	s.ciAuto = ci
+	s.hasCI = hasCI
 	s.dirty = false
 }
 
@@ -165,7 +169,7 @@ func (s *Scanner) ScanPayload(data []byte) []Finding {
 	if s.csAuto != nil {
 		collect(s.csAuto.scan(data))
 	}
-	if s.ciAuto != nil {
+	if s.ciAuto != nil && s.hasCI {
 		collect(s.ciAuto.scan(toLower(data)))
 	}
 	return findings
@@ -176,7 +180,10 @@ func (s *Scanner) ScanPayload(data []byte) []Finding {
 // equivalent to the automaton path; faster for small rule sets.
 func (s *Scanner) scanLinearAllLocked(data []byte) []Finding {
 	var findings []Finding
-	lower := toLower(data)
+	var lower []byte
+	if s.hasCI {
+		lower = toLower(data)
+	}
 	for _, sig := range s.Signatures {
 		if len(sig.Pattern) == 0 {
 			continue

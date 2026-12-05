@@ -14,7 +14,11 @@ import (
 )
 
 // DefaultMaxFileSize caps a single carved artifact.
-const DefaultMaxFileSize = 16 << 20 // 16 MiB
+const (
+	DefaultMaxFileSize   = 16 << 20  // 16 MiB
+	DefaultMaxTotalFiles = 1000
+	DefaultMaxTotalBytes = 256 << 20 // 256 MiB
+)
 
 // File is a carved artifact.
 type File struct {
@@ -72,24 +76,46 @@ func extByContentType(ct string) string {
 }
 
 // WriteFiles writes carved files into dir with sanitized, index-prefixed names.
-// dir is created if needed. Returns the paths written.
+// Uses os.OpenRoot to prevent symlink traversal/overwrite attacks and restricts
+// permissions to 0700/0600 with total file and byte caps.
 func WriteFiles(dir string, files []File) ([]string, error) {
 	if len(files) == 0 {
 		return nil, nil
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
 	var paths []string
+	var totalBytes int64
 	for i, f := range files {
+		if i >= DefaultMaxTotalFiles {
+			break
+		}
+		if totalBytes+int64(len(f.Data)) > DefaultMaxTotalBytes {
+			break
+		}
 		name := fmt.Sprintf("artifact_%03d%s", i, extByContentType(f.ContentType))
 		// Sanitize: base name only, no traversal.
 		name = filepath.Base(filepath.Clean(name))
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, f.Data, 0o644); err != nil {
+		wf, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if err != nil {
 			return paths, err
 		}
-		paths = append(paths, p)
+		if _, err := wf.Write(f.Data); err != nil {
+			_ = wf.Close()
+			return paths, err
+		}
+		if err := wf.Close(); err != nil {
+			return paths, err
+		}
+		totalBytes += int64(len(f.Data))
+		paths = append(paths, filepath.Join(dir, name))
 	}
 	return paths, nil
 }

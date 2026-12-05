@@ -3,7 +3,7 @@
 BINARY_NAME := lamprey
 BUILD_DIR   := build
 GO          := $(shell which go)
-VERSION     := $(shell cat VERSION 2>/dev/null || echo "0.3.0-beta.1")
+VERSION     := $(shell cat VERSION 2>/dev/null || echo "0.5.0-RC")
 LDFLAGS     := -s -w -X github.com/loudmumble/lamprey/cmd/lamprey/cmd.version=$(VERSION)
 
 # build cross-compiles for all platforms (no local binary). Use build-local for the host.

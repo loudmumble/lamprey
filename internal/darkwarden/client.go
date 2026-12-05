@@ -14,11 +14,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 )
+
+func validateHTTPSURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("darkwarden: server URL %q must use https://", raw)
+	}
+	return nil
+}
+
+func noRedirect(_ *http.Request, _ []*http.Request) error {
+	return errors.New("darkwarden: redirects are disabled")
+}
 
 // SVID is an identity document held by an agent (cert + private key + the CA that
 // signed it).
@@ -42,19 +55,27 @@ type svidResponse struct {
 // darkwarden's server certificate (distributed out-of-band with the join token);
 // the agent has no client cert yet, so this is a server-authenticated TLS call.
 func Enroll(ctx context.Context, serverURL, joinToken string, trustCA []byte) (*SVID, error) {
+	if err := validateHTTPSURL(serverURL); err != nil {
+		return nil, err
+	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(trustCA) {
 		return nil, errors.New("client: invalid trust CA PEM")
 	}
-	hc := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13},
-	}}
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: 30 * time.Second, Transport: tr, CheckRedirect: noRedirect}
 	body, _ := json.Marshal(map[string]string{"join_token": joinToken})
 	return postSVID(ctx, hc, serverURL+"/enroll", body)
 }
 
 // Renew presents the current SVID (mutual TLS) and returns a fresh one.
 func Renew(ctx context.Context, serverURL string, cur *SVID) (*SVID, error) {
+	if err := validateHTTPSURL(serverURL); err != nil {
+		return nil, err
+	}
 	cert, err := tls.X509KeyPair(cur.CertPEM, cur.KeyPEM)
 	if err != nil {
 		return nil, err
@@ -63,13 +84,15 @@ func Renew(ctx context.Context, serverURL string, cur *SVID) (*SVID, error) {
 	if !pool.AppendCertsFromPEM(cur.CAPEM) {
 		return nil, errors.New("client: invalid CA PEM")
 	}
-	hc := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
 			RootCAs:      pool,
 			MinVersion:   tls.VersionTLS13,
 		},
-	}}
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: 30 * time.Second, Transport: tr, CheckRedirect: noRedirect}
 	return postSVID(ctx, hc, serverURL+"/renew", nil)
 }
 
@@ -102,6 +125,9 @@ func postSVID(ctx context.Context, hc *http.Client, url string, body []byte) (*S
 // authenticating with the caller's SVID (mutual TLS). Used by the per-host
 // supervisor to drive the kill-switch.
 func Denylist(ctx context.Context, serverURL string, svid *SVID) ([]string, error) {
+	if err := validateHTTPSURL(serverURL); err != nil {
+		return nil, err
+	}
 	cert, err := tls.X509KeyPair(svid.CertPEM, svid.KeyPEM)
 	if err != nil {
 		return nil, err
@@ -110,13 +136,15 @@ func Denylist(ctx context.Context, serverURL string, svid *SVID) ([]string, erro
 	if !pool.AppendCertsFromPEM(svid.CAPEM) {
 		return nil, errors.New("client: invalid CA PEM")
 	}
-	hc := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{
+	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
 			RootCAs:      pool,
 			MinVersion:   tls.VersionTLS13,
 		},
-	}}
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Timeout: 15 * time.Second, Transport: tr, CheckRedirect: noRedirect}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/denylist", nil)
 	if err != nil {
 		return nil, err
@@ -145,18 +173,41 @@ func Denylist(ctx context.Context, serverURL string, svid *SVID) ([]string, erro
 	return names, nil
 }
 
-// Save writes the SVID to dir as cert.pem (0644), key.pem (0600), ca.pem (0644).
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// Save writes the SVID atomically to dir as cert.pem (0644), key.pem (0600), ca.pem (0644).
 func (s *SVID) Save(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), s.CertPEM, 0o644); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, "cert.pem"), s.CertPEM, 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "key.pem"), s.KeyPEM, 0o600); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, "key.pem"), s.KeyPEM, 0o600); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "ca.pem"), s.CAPEM, 0o644)
+	return writeFileAtomic(filepath.Join(dir, "ca.pem"), s.CAPEM, 0o644)
 }
 
 // Load reads an SVID previously saved to dir, deriving Name/URI from the cert.

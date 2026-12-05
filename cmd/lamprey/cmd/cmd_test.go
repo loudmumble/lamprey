@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 func buildRawPacket(srcPort, dstPort int, payload []byte) []byte {
@@ -69,17 +72,25 @@ func writeTempPcap(t *testing.T, packets ...[]byte) string {
 	return path
 }
 
-func resetCmdFlags() {
-	// Reset user-defined flag variables
-	analyzeFormat = "json"
-	analyzeCredentials = true
-	analyzeAnomalies = true
-	detectRedact = true
-	streamHost = "127.0.0.1"
-	streamPort = 8765
+func resetFlagSet(fs *pflag.FlagSet) {
+	fs.VisitAll(func(f *pflag.Flag) {
+		_ = f.Value.Set(f.DefValue)
+		f.Changed = false
+	})
+}
 
-	// Reset cobra's sticky help flag on all commands
+func resetCmdTree(c *cobra.Command) {
+	resetFlagSet(c.Flags())
+	resetFlagSet(c.PersistentFlags())
+	for _, sub := range c.Commands() {
+		resetCmdTree(sub)
+	}
+}
+
+func resetCmdFlags() {
+	resetCmdTree(rootCmd)
 	rootCmd.Flags().Set("help", "false")
+	rootCmd.Flags().Set("version", "false")
 	for _, cmd := range rootCmd.Commands() {
 		cmd.Flags().Set("help", "false")
 	}
@@ -362,13 +373,16 @@ func TestRulesValidateBad(t *testing.T) {
 }
 
 func TestAnalyzeFailOn(t *testing.T) {
-	// test.pcap contains a critical basic_auth credential.
-	_, _, err := executeCmd("analyze", "../../../test.pcap", "--fail-on", "critical")
+	// Synthetic PCAP containing a critical basic_auth credential.
+	pkt := buildRawPacket(54321, 80, []byte("GET /admin HTTP/1.1\r\nHost: example.com\r\nAuthorization: Basic YWRtaW46c2VjcmV0cGFzcw==\r\n\r\n"))
+	path := writeTempPcap(t, pkt)
+
+	_, _, err := executeCmd("analyze", path, "--fail-on", "critical")
 	if err == nil {
 		t.Error("expected non-zero gate error for critical finding")
 	}
-	// With a threshold above any finding, it should pass.
-	if _, _, err := executeCmd("analyze", "../../../test.pcap", "--credentials=false", "--ids=false", "--anomalies=false", "--dns=false", "--fail-on", "critical"); err != nil {
+	// With detectors disabled, there should be no critical finding and it should pass.
+	if _, _, err := executeCmd("analyze", path, "--credentials=false", "--ids=false", "--anomalies=false", "--dns=false", "--fail-on", "critical"); err != nil {
 		t.Errorf("expected clean pass, got: %v", err)
 	}
 }

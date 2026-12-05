@@ -24,6 +24,9 @@ func ParseSuricataRuleFull(line string) (Rule, bool, error) {
 	opts := tokenizeOptions(m[1])
 
 	rule := Rule{Severity: "medium"}
+	if parenIdx := strings.Index(trimmed, "("); parenIdx > 0 {
+		rule.Header = parseRuleHeader(trimmed[:parenIdx])
+	}
 	var cur *Content // content the modifiers apply to
 
 	for _, opt := range opts {
@@ -37,11 +40,17 @@ func ParseSuricataRuleFull(line string) (Rule, bool, error) {
 			p, _ := strconv.Atoi(val)
 			rule.Severity = suricataPriorityToSeverity(p)
 		case "content":
-			pat, err := parseSuricataContent(unquote(val))
+			negated := false
+			cv := strings.TrimSpace(val)
+			if strings.HasPrefix(cv, "!") {
+				negated = true
+				cv = strings.TrimSpace(cv[1:])
+			}
+			pat, err := parseSuricataContent(unquote(cv))
 			if err != nil {
 				return Rule{}, false, err
 			}
-			rule.Contents = append(rule.Contents, Content{Pattern: pat})
+			rule.Contents = append(rule.Contents, Content{Pattern: pat, Negated: negated})
 			cur = &rule.Contents[len(rule.Contents)-1]
 		case "nocase":
 			if cur != nil {
@@ -67,9 +76,10 @@ func ParseSuricataRuleFull(line string) (Rule, bool, error) {
 			}
 		case "pcre":
 			re, err := compilePCRE(unquote(val))
-			if err == nil {
-				rule.PCRE = re
+			if err != nil {
+				return Rule{}, false, fmt.Errorf("invalid pcre %s: %w", val, err)
 			}
+			rule.PCRE = re
 		case "flowbits":
 			applyFlowbits(&rule, val)
 		}
@@ -115,8 +125,14 @@ func applyFlowbits(rule *Rule, val string) {
 	switch action {
 	case "set":
 		rule.FlowbitsSet = append(rule.FlowbitsSet, name)
+	case "unset":
+		rule.FlowbitsUnset = append(rule.FlowbitsUnset, name)
 	case "isset":
 		rule.FlowbitsIsset = append(rule.FlowbitsIsset, name)
+	case "isnotset":
+		rule.FlowbitsIsNotSet = append(rule.FlowbitsIsNotSet, name)
+	case "toggle":
+		rule.FlowbitsToggle = append(rule.FlowbitsToggle, name)
 	case "noalert":
 		rule.NoAlert = true
 	}
@@ -175,6 +191,10 @@ func tokenizeOptions(body string) []optToken {
 	for i := 0; i < len(body); i++ {
 		ch := body[i]
 		switch {
+		case ch == '\\' && inQuote && i+1 < len(body):
+			cur.WriteByte(ch)
+			i++
+			cur.WriteByte(body[i])
 		case ch == '"':
 			inQuote = !inQuote
 			cur.WriteByte(ch)

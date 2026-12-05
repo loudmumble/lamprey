@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/loudmumble/lamprey/pkg/anomaly"
 	"github.com/loudmumble/lamprey/pkg/capture"
@@ -17,23 +19,99 @@ import (
 	"github.com/loudmumble/lamprey/pkg/target"
 )
 
+// MaxInputFileBytes caps PCAP/rule files read by MCP tools to prevent OOM DoS.
+const MaxInputFileBytes int64 = 256 << 20 // 256 MiB
+
 // ToolDef describes an MCP tool.
 type ToolDef struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	InputSchema map[string]interface{} `json:"inputSchema"`
 }
 
-// ListTools returns the available MCP tools.
+func pcapOnlySchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"pcap_file": map[string]interface{}{"type": "string", "description": "Path to the PCAP/PCAPNG file"},
+		},
+		"required": []string{"pcap_file"},
+	}
+}
+
+// ListTools returns the available MCP tools with accurate per-tool JSON Schemas.
 func ListTools() []ToolDef {
 	return []ToolDef{
-		{Name: "lamprey_analyze", Description: "Analyze a PCAP file for protocols, credentials, and anomalies. Produces a full traffic analysis report."},
-		{Name: "lamprey_credentials", Description: "Scan a PCAP file specifically for credential leaks (passwords, tokens, API keys)."},
-		{Name: "lamprey_hosts", Description: "Discover and profile hosts from a PCAP file, including OS hints, open ports, and services."},
-		{Name: "lamprey_report", Description: "Generate a formatted report from a PCAP file in JSON, Markdown, CSV, or YAML format."},
-		{Name: "lamprey_dns", Description: "Parse DNS from a PCAP file and flag tunneling and DGA domains."},
-		{Name: "lamprey_tls", Description: "Extract TLS handshake metadata (SNI, ALPN, versions) and JA3/JA4 fingerprints from a PCAP file."},
-		{Name: "lamprey_scan", Description: "Run the IDS signature engine over a PCAP file (built-in rules plus an optional rules file)."},
-		{Name: "lamprey_flows", Description: "Build bidirectional flow/conversation records (bytes, packets, duration) from a PCAP file."},
+		{
+			Name:        "lamprey_analyze",
+			Description: "Analyze a PCAP file for protocols, credentials, and anomalies. Produces a full traffic analysis report.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"pcap_file":   map[string]interface{}{"type": "string", "description": "Path to the PCAP/PCAPNG file"},
+					"format":      map[string]interface{}{"type": "string", "description": "Output format: json, table, csv, yaml, sarif, html"},
+					"credentials": map[string]interface{}{"type": "boolean", "description": "Scan for credentials (default true)"},
+					"anomalies":   map[string]interface{}{"type": "boolean", "description": "Detect anomalies (default true)"},
+				},
+				"required": []string{"pcap_file"},
+			},
+		},
+		{
+			Name:        "lamprey_credentials",
+			Description: "Scan a PCAP file specifically for credential leaks (passwords, tokens, API keys).",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"pcap_file": map[string]interface{}{"type": "string", "description": "Path to the PCAP/PCAPNG file"},
+					"redact":    map[string]interface{}{"type": "boolean", "description": "Redact matched values (default true)"},
+				},
+				"required": []string{"pcap_file"},
+			},
+		},
+		{
+			Name:        "lamprey_hosts",
+			Description: "Discover and profile hosts from a PCAP file, including OS hints, open ports, and services.",
+			InputSchema: pcapOnlySchema(),
+		},
+		{
+			Name:        "lamprey_report",
+			Description: "Generate a formatted report from a PCAP file in JSON, Markdown, CSV, YAML, SARIF, or HTML format.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"pcap_file": map[string]interface{}{"type": "string", "description": "Path to the PCAP/PCAPNG file"},
+					"format":    map[string]interface{}{"type": "string", "description": "Output format: json, table, csv, yaml, sarif, html"},
+				},
+				"required": []string{"pcap_file"},
+			},
+		},
+		{
+			Name:        "lamprey_dns",
+			Description: "Parse DNS from a PCAP file and flag tunneling and DGA domains.",
+			InputSchema: pcapOnlySchema(),
+		},
+		{
+			Name:        "lamprey_tls",
+			Description: "Extract TLS handshake metadata (SNI, ALPN, versions) and JA3/JA4 fingerprints from a PCAP file.",
+			InputSchema: pcapOnlySchema(),
+		},
+		{
+			Name:        "lamprey_scan",
+			Description: "Run the IDS signature engine over a PCAP file (built-in rules plus an optional rules file).",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"pcap_file":  map[string]interface{}{"type": "string", "description": "Path to the PCAP/PCAPNG file"},
+					"rules_file": map[string]interface{}{"type": "string", "description": "Optional additional YAML/JSON/Suricata rules file"},
+				},
+				"required": []string{"pcap_file"},
+			},
+		},
+		{
+			Name:        "lamprey_flows",
+			Description: "Build bidirectional flow/conversation records (bytes, packets, duration) from a PCAP file.",
+			InputSchema: pcapOnlySchema(),
+		},
 	}
 }
 
@@ -61,13 +139,51 @@ func CallTool(name string, arguments map[string]interface{}) (string, error) {
 	}
 }
 
-func loadPackets(pcapPath string) ([]*capture.ParsedPacket, error) {
-	data, err := os.ReadFile(pcapPath)
+// validateInputPath enforces regular-file type, MaxInputFileBytes cap, and
+// optional directory confinement when LAMPREY_ALLOWED_DIR is set.
+func validateInputPath(p string) (string, error) {
+	cleaned := filepath.Clean(p)
+	absPath, err := filepath.Abs(cleaned)
 	if err != nil {
-		return nil, fmt.Errorf("read PCAP file: %w", err)
+		return "", fmt.Errorf("invalid path: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return "", fmt.Errorf("access file: %w", err)
+	}
+	if allowed := strings.TrimSpace(os.Getenv("LAMPREY_ALLOWED_DIR")); allowed != "" {
+		allowedAbs, err := filepath.Abs(allowed)
+		if err != nil {
+			return "", fmt.Errorf("invalid LAMPREY_ALLOWED_DIR: %w", err)
+		}
+		if resolvedAllowed, err := filepath.EvalSymlinks(allowedAbs); err == nil {
+			allowedAbs = resolvedAllowed
+		}
+		rel, err := filepath.Rel(allowedAbs, resolved)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			return "", fmt.Errorf("path %q is outside allowed directory", p)
+		}
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("stat file: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("path %q is not a regular file", p)
+	}
+	if fi.Size() > MaxInputFileBytes {
+		return "", fmt.Errorf("file size %d exceeds limit %d", fi.Size(), MaxInputFileBytes)
+	}
+	return resolved, nil
+}
+
+func loadPackets(pcapPath string) ([]*capture.ParsedPacket, error) {
+	safePath, err := validateInputPath(pcapPath)
+	if err != nil {
+		return nil, err
 	}
 	cap := capture.NewPacketCapture()
-	packets, err := cap.LoadPcapBytes(data)
+	packets, err := cap.LoadPcap(safePath)
 	if err != nil {
 		return nil, fmt.Errorf("parse PCAP: %w", err)
 	}

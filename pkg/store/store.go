@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -21,6 +22,7 @@ type Record struct {
 
 // Store is an append-only JSONL file.
 type Store struct {
+	mu   sync.Mutex
 	path string
 }
 
@@ -29,26 +31,37 @@ func Open(path string) *Store { return &Store{path: path} }
 
 // Append writes one record as a JSON line.
 func (s *Store) Append(rec Record) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if rec.Time.IsZero() {
 		rec.Time = time.Now().UTC()
 	}
-	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
-	defer f.Close()
 	b, err := json.Marshal(rec)
 	if err != nil {
+		_ = f.Close()
 		return err
 	}
 	if _, err := f.Write(append(b, '\n')); err != nil {
+		_ = f.Close()
 		return err
 	}
-	return nil
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // Load reads all records from the store. A missing file yields an empty slice.
 func (s *Store) Load() ([]Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	f, err := os.Open(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {

@@ -314,16 +314,77 @@ type CertInfo struct {
 	Warnings       []string  `json:"warnings,omitempty"`
 }
 
-// ParseCertificate parses a TLS Certificate handshake message and returns the
-// leaf certificate's details plus any security warnings (expired, self-signed,
-// weak key, weak signature). Works for TLS 1.2-style Certificate messages.
+// findHandshakeMessage scans a sequence of TLS handshake records and
+// concatenated handshake messages to locate the first message of wantType.
+func findHandshakeMessage(data []byte, wantType int) ([]byte, error) {
+	var hsStream []byte
+	c := &cursor{b: data}
+	for len(c.b)-c.pos >= 5 {
+		ct, err := c.u8()
+		if err != nil {
+			break
+		}
+		if _, err = c.u16(); err != nil {
+			break
+		}
+		recLen, err := c.u16()
+		if err != nil {
+			break
+		}
+		rec, err := c.bytes(recLen)
+		if err != nil {
+			if ct == recordHandshake {
+				hsStream = append(hsStream, data[c.pos:]...)
+			}
+			break
+		}
+		if ct == recordHandshake {
+			hsStream = append(hsStream, rec...)
+		} else if len(hsStream) == 0 {
+			return nil, fmt.Errorf("tls: not a handshake record (type %d)", ct)
+		} else {
+			// Stop after handshake records (e.g. ChangeCipherSpec / AppData).
+			break
+		}
+	}
+	hc := &cursor{b: hsStream}
+	firstType := -1
+	for len(hc.b)-hc.pos >= 4 {
+		htype, err := hc.u8()
+		if err != nil {
+			break
+		}
+		if firstType == -1 {
+			firstType = htype
+		}
+		hlen, err := hc.u24()
+		if err != nil {
+			break
+		}
+		body, err := hc.bytes(hlen)
+		if err != nil {
+			if htype == wantType {
+				return hsStream[hc.pos:], nil
+			}
+			break
+		}
+		if htype == wantType {
+			return body, nil
+		}
+	}
+	if firstType >= 0 {
+		return nil, fmt.Errorf("tls: handshake type %d not found (first was %d)", wantType, firstType)
+	}
+	return nil, fmt.Errorf("tls: no handshake message found")
+}
+
+// ParseCertificate parses a TLS Certificate handshake message from a single
+// record or a full server handshake stream (e.g., ServerHello + Certificate)
+// and returns the leaf certificate's details plus any security warnings.
 func ParseCertificate(data []byte) (*CertInfo, error) {
-	htype, body, err := handshakeBody(data)
+	body, err := findHandshakeMessage(data, handshakeCertificate)
 	if err != nil {
 		return nil, err
-	}
-	if htype != handshakeCertificate {
-		return nil, fmt.Errorf("tls: not a Certificate message (handshake type %d)", htype)
 	}
 	c := &cursor{b: body}
 	// certificate_list length (3 bytes), then for each: cert length (3) + DER.
@@ -362,8 +423,15 @@ func ParseCertificate(data []byte) (*CertInfo, error) {
 	if info.SelfSigned {
 		info.Warnings = append(info.Warnings, "self-signed certificate")
 	}
-	if info.PublicKeyBits > 0 && info.PublicKeyBits < 2048 {
-		info.Warnings = append(info.Warnings, fmt.Sprintf("weak public key (%d bits)", info.PublicKeyBits))
+	switch cert.PublicKey.(type) {
+	case *rsa.PublicKey:
+		if info.PublicKeyBits > 0 && info.PublicKeyBits < 2048 {
+			info.Warnings = append(info.Warnings, fmt.Sprintf("weak public key (%d bits)", info.PublicKeyBits))
+		}
+	case *ecdsa.PublicKey:
+		if info.PublicKeyBits > 0 && info.PublicKeyBits < 256 {
+			info.Warnings = append(info.Warnings, fmt.Sprintf("weak public key (%d bits)", info.PublicKeyBits))
+		}
 	}
 	switch cert.SignatureAlgorithm {
 	case x509.MD2WithRSA, x509.MD5WithRSA, x509.SHA1WithRSA, x509.DSAWithSHA1, x509.ECDSAWithSHA1:
@@ -527,7 +595,13 @@ func (ch *ClientHello) ja4c() string {
 	sort.Ints(exts)
 	// Signature algorithms in original order (GREASE removed), not sorted.
 	sigs := filterGREASE(ch.SignatureAlgos)
-	payload := hexCSV(exts) + "_" + hexCSV(sigs)
+	if len(exts) == 0 && len(sigs) == 0 {
+		return "000000000000"
+	}
+	payload := hexCSV(exts)
+	if len(sigs) > 0 {
+		payload += "_" + hexCSV(sigs)
+	}
 	return sha12(payload)
 }
 
@@ -554,21 +628,38 @@ func ja4Version(v int) string {
 		return "11"
 	case 0x0301:
 		return "10"
+	case 0x0300:
+		return "s3"
+	case 0x0002:
+		return "s2"
+	case 0xfeff:
+		return "d1"
+	case 0xfefd:
+		return "d2"
+	case 0xfefc:
+		return "d3"
 	default:
 		return "00"
 	}
 }
 
+func isASCIIAlnum(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 func ja4ALPN(alpn []string) string {
-	if len(alpn) == 0 {
+	if len(alpn) == 0 || alpn[0] == "" {
 		return "00"
 	}
 	first := alpn[0]
-	last := alpn[len(alpn)-1]
-	if first == "" || last == "" {
-		return "00"
+	a, b := first[0], first[len(first)-1]
+	if isASCIIAlnum(a) && isASCIIAlnum(b) {
+		return string([]byte{a, b})
 	}
-	return string(first[0]) + string(last[len(last)-1])
+	// FoxIO JA4 spec: if first or last byte is non-alphanumeric, use first/last
+	// hex nibble of the first ALPN value.
+	hexStr := fmt.Sprintf("%x", first)
+	return string([]byte{hexStr[0], hexStr[len(hexStr)-1]})
 }
 
 func cap2(n int) int {

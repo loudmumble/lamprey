@@ -8,12 +8,18 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	maxBannerReadBytes = 4096
+	maxProbeConcurrency = 512
 )
 
 // PortResult is the outcome of probing one port.
@@ -39,6 +45,9 @@ func (c Config) norm() Config {
 	if c.Concurrency <= 0 {
 		c.Concurrency = 100
 	}
+	if c.Concurrency > maxProbeConcurrency {
+		c.Concurrency = maxProbeConcurrency
+	}
 	return c
 }
 
@@ -60,8 +69,13 @@ func ScanPorts(ctx context.Context, host string, ports []int, cfg Config) []Port
 	var wg sync.WaitGroup
 
 	for i, port := range ports {
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return results
+		case sem <- struct{}{}:
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(idx, p int) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -95,15 +109,32 @@ func probePort(ctx context.Context, host string, port int, cfg Config) PortResul
 	res.Open = true
 	res.RTT = time.Since(start)
 	if cfg.GrabBanner {
-		res.Banner = grabBanner(conn, port, cfg.Timeout)
+		res.Banner = grabBanner(ctx, conn, port, cfg.Timeout)
 	}
 	conn.Close()
 	return res
 }
 
-func grabBanner(conn net.Conn, port int, timeout time.Duration) string {
-	conn.SetDeadline(time.Now().Add(timeout))
-	br := bufio.NewReader(conn)
+func grabBanner(ctx context.Context, conn net.Conn, port int, timeout time.Duration) string {
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	conn.SetDeadline(deadline)
+
+	// Unblock Read if ctx is cancelled early.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			conn.SetDeadline(time.Now())
+		case <-done:
+		}
+	}()
+
+	// Bound banner reads so a hostile server streaming non-\n bytes cannot OOM.
+	br := bufio.NewReader(io.LimitReader(conn, maxBannerReadBytes))
 
 	// Nudge request/response protocols that stay silent until spoken to.
 	switch port {
@@ -119,7 +150,8 @@ func grabBanner(conn net.Conn, port int, timeout time.Duration) string {
 }
 
 // DiscoverHosts probes the given ports across every host in a CIDR and returns
-// the addresses with at least one open port.
+// the addresses with at least one open port. Total concurrent TCP dials across
+// all hosts and ports are bounded by cfg.Concurrency.
 func DiscoverHosts(ctx context.Context, cidr string, ports []int, cfg Config) ([]string, error) {
 	cfg = cfg.norm()
 	hosts, err := expandCIDR(cidr)
@@ -127,31 +159,44 @@ func DiscoverHosts(ctx context.Context, cidr string, ports []int, cfg Config) ([
 		return nil, err
 	}
 	var (
-		mu    sync.Mutex
-		alive []string
-		wg    sync.WaitGroup
+		mu       sync.Mutex
+		aliveSet = make(map[string]bool)
+		wg       sync.WaitGroup
 	)
 	sem := make(chan struct{}, cfg.Concurrency)
 	for _, h := range hosts {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(host string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			// Per-host probe uses a smaller fan-out to bound total goroutines.
-			hc := cfg
-			hc.Concurrency = len(ports)
-			if hc.Concurrency > 32 {
-				hc.Concurrency = 32
+		for _, p := range ports {
+			select {
+			case <-ctx.Done():
+				wg.Wait()
+				goto finish
+			case sem <- struct{}{}:
 			}
-			if len(OpenPorts(ctx, host, ports, hc)) > 0 {
-				mu.Lock()
-				alive = append(alive, host)
-				mu.Unlock()
+			mu.Lock()
+			alreadyAlive := aliveSet[h]
+			mu.Unlock()
+			if alreadyAlive {
+				<-sem
+				continue
 			}
-		}(h)
+			wg.Add(1)
+			go func(host string, port int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if probePort(ctx, host, port, cfg).Open {
+					mu.Lock()
+					aliveSet[host] = true
+					mu.Unlock()
+				}
+			}(h, p)
+		}
 	}
 	wg.Wait()
+finish:
+	alive := make([]string, 0, len(aliveSet))
+	for h := range aliveSet {
+		alive = append(alive, h)
+	}
 	sort.Strings(alive)
 	return alive, nil
 }

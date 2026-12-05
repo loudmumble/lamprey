@@ -1,6 +1,6 @@
 import {useState, useEffect} from 'react';
 import './style.css';
-import {AnalyzePCAP, ListInterfaces, StartSniffing, StopSniffing, AddSignature} from "../wailsjs/go/main/App";
+import {AnalyzePCAP, SelectPCAPFile, ListInterfaces, StartSniffing, StopSniffing} from "../wailsjs/go/main/App";
 import {EventsOn, EventsOff} from "../wailsjs/runtime/runtime";
 
 interface Threat {
@@ -53,9 +53,15 @@ function App() {
             setAlerts(prev => [alert, ...prev].slice(0, 10));
         });
 
+        EventsOn("sniffing_error", (msg: string) => {
+            setError(msg);
+            setIsSniffing(false);
+        });
+
         return () => {
             EventsOff("packet_received");
             EventsOff("security_alert");
+            EventsOff("sniffing_error");
         };
     }, []);
 
@@ -68,9 +74,8 @@ function App() {
                 setError("Please select an interface first");
                 return;
             }
+            setError(null);
             try {
-                // Add demo signature for verification
-                await AddSignature("Log4Shell Attempt", "Possible Log4j exploitation attempt", "${jndi:ldap:", "critical");
                 await StartSniffing(selectedIface);
                 setIsSniffing(true);
                 setReport(null);
@@ -80,13 +85,13 @@ function App() {
         }
     };
 
-    const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        setLoading(true);
+    const handleOpenPCAP = async () => {
         setError(null);
         try {
-            const result = await AnalyzePCAP((file as any).path || file.name);
+            const path = await SelectPCAPFile();
+            if (!path) return;
+            setLoading(true);
+            const result = await AnalyzePCAP(path);
             setReport(result as Report);
         } catch (err: any) {
             setError(err.toString());
@@ -119,12 +124,22 @@ function App() {
                     >
                         {isSniffing ? "Stop Sniffing" : "Live Sniff"}
                     </button>
-                    <label className="btn-premium cursor-pointer inline-block">
-                        <span>Open PCAP</span>
-                        <input type="file" className="hidden" onChange={handleFileChange} />
-                    </label>
+                    <button
+                        className="btn-premium cursor-pointer inline-block"
+                        onClick={handleOpenPCAP}
+                        disabled={loading}
+                    >
+                        {loading ? "Analyzing..." : "Open PCAP"}
+                    </button>
                 </div>
             </header>
+
+            {error && (
+                <div className="premium-card p-4 mb-6 border-red-500/50 bg-red-500/10 text-red-200 flex justify-between items-center">
+                    <span>{error}</span>
+                    <button className="text-xs underline ml-4" onClick={() => setError(null)}>Dismiss</button>
+                </div>
+            )}
 
             {alerts.length > 0 && (
                 <div className="space-y-2 mb-8">
@@ -207,19 +222,25 @@ function App() {
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-700/30">
-                                        {section.data.map((row, i) => (
-                                            <tr key={i} className="hover:bg-white/5 transition-colors">
-                                                {Object.values(row).map((val: any, j) => (
-                                                    <td key={j} className="px-6 py-4 truncate max-w-xs">
-                                                        {typeof val === 'string' && val.includes('secret') ? (
-                                                            <span className="bg-red-500/20 text-red-300 px-2 py-0.5 rounded border border-red-500/30">
-                                                                {val}
-                                                            </span>
-                                                        ) : val?.toString()}
-                                                    </td>
-                                                ))}
-                                            </tr>
-                                        ))}
+                                        {section.data.map((row, i) => {
+                                            const cols = Object.keys(section.data[0]);
+                                            return (
+                                                <tr key={i} className="hover:bg-white/5 transition-colors">
+                                                    {cols.map((col, j) => {
+                                                        const val = row[col];
+                                                        return (
+                                                            <td key={j} className="px-6 py-4 truncate max-w-xs">
+                                                                {typeof val === 'string' && val.includes('secret') ? (
+                                                                    <span className="bg-red-500/20 text-red-300 px-2 py-0.5 rounded border border-red-500/30">
+                                                                        {val}
+                                                                    </span>
+                                                                ) : val?.toString()}
+                                                            </td>
+                                                        );
+                                                    })}
+                                                </tr>
+                                            );
+                                        })}
                                     </tbody>
                                 </table>
                             </div>

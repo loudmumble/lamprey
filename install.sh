@@ -10,8 +10,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BINARY_NAME="lamprey"
 BINARY_PATH="${SCRIPT_DIR}/build/${BINARY_NAME}"
 MAKE_TARGET="build-local"
-MIN_GO_MAJOR=1
-MIN_GO_MINOR=24
+# Minimum Go version is read from go.mod so it cannot drift from the module
+# (go.mod is bumped by `go get -u` / `go mod tidy`).
+GO_MOD_VERSION="$(awk '$1=="go"{print $2; exit}' "${SCRIPT_DIR}/go.mod" 2>/dev/null || true)"
+GO_MOD_VERSION="${GO_MOD_VERSION:-1.26}"
+MIN_GO_MAJOR="$(echo "$GO_MOD_VERSION" | cut -d. -f1)"
+MIN_GO_MINOR="$(echo "$GO_MOD_VERSION" | cut -d. -f2)"
 INSTALL_FLAG=false
 
 # Colors
@@ -85,7 +89,10 @@ if [[ -z "$GO_BIN" ]]; then
 fi
 
 GO_VERSION_STR="$("$GO_BIN" version 2>&1)"
-GO_VERSION_NUM="$(echo "$GO_VERSION_STR" | grep -oP 'go\K[0-9]+\.[0-9]+')"
+GO_VERSION_NUM="$(printf '%s\n' "$GO_VERSION_STR" | sed -nE 's/.*go([0-9]+\.[0-9]+).*/\1/p' | head -n1)"
+if [[ -z "$GO_VERSION_NUM" ]]; then
+  die "Could not parse Go version from: ${GO_VERSION_STR}"
+fi
 GO_ACTUAL_MAJOR="$(echo "$GO_VERSION_NUM" | cut -d. -f1)"
 GO_ACTUAL_MINOR="$(echo "$GO_VERSION_NUM" | cut -d. -f2)"
 
@@ -99,6 +106,15 @@ if (( GO_ACTUAL_MAJOR < MIN_GO_MAJOR || (GO_ACTUAL_MAJOR == MIN_GO_MAJOR && GO_A
   die "Please upgrade Go and re-run."
 fi
 log_ok "Go ${GO_VERSION_NUM} at ${GO_BIN}"
+
+# The Makefile invokes `go` from PATH. If the Go found above is not the first
+# `go` on PATH (or go is not on PATH at all), put its directory first so make
+# builds with the version that was just checked.
+GO_BIN="$(command -v "$GO_BIN")"
+if [[ "$(command -v go 2>/dev/null || true)" != "$GO_BIN" ]]; then
+  log_warn "Using Go at ${GO_BIN} — prepending its directory to PATH for make."
+  export PATH="$(dirname "$GO_BIN"):${PATH}"
+fi
 
 # ── Step 3: Build ────────────────────────────────────────────────────────────
 log_step 3 "Building ${BINARY_NAME} (CGO_ENABLED=0, make ${MAKE_TARGET})"
@@ -132,10 +148,10 @@ fi
 if [[ "${INSTALL_FLAG}" == "true" ]]; then
   log_step 5 "Installing to /usr/local/bin/${BINARY_NAME}"
   if [[ ! -w /usr/local/bin ]]; then
-    echo "  Running: sudo cp ${BINARY_PATH} /usr/local/bin/${BINARY_NAME}"
-    sudo cp "${BINARY_PATH}" "/usr/local/bin/${BINARY_NAME}"
+    echo "  Running: sudo install -m 0755 ${BINARY_PATH} /usr/local/bin/${BINARY_NAME}"
+    sudo install -m 0755 "${BINARY_PATH}" "/usr/local/bin/${BINARY_NAME}"
   else
-    cp "${BINARY_PATH}" "/usr/local/bin/${BINARY_NAME}"
+    install -m 0755 "${BINARY_PATH}" "/usr/local/bin/${BINARY_NAME}"
   fi
   log_ok "Installed: /usr/local/bin/${BINARY_NAME}"
 fi

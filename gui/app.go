@@ -37,13 +37,15 @@ func (f guiTLSFingerprint) Summary() map[string]interface{} {
 	}
 }
 
+const maxGUIPcapBytes int64 = 256 << 20 // 256 MiB
+
 // App struct
 type App struct {
-	ctx      context.Context
-	capture  *capture.PacketCapture
-	scanner  *scanner.Scanner
-	stopChan chan struct{}
-	mu       sync.Mutex
+	ctx         context.Context
+	capture     *capture.PacketCapture
+	scanner     *scanner.Scanner
+	cancelSniff context.CancelFunc
+	mu          sync.Mutex
 }
 
 // NewApp creates a new App application struct
@@ -60,15 +62,34 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 }
 
+// SelectPCAPFile opens a native OS file dialog to pick a PCAP/PCAPNG file.
+func (a *App) SelectPCAPFile() (string, error) {
+	if a.ctx == nil {
+		return "", fmt.Errorf("application context not initialized")
+	}
+	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "Open PCAP Capture",
+		Filters: []runtime.FileFilter{
+			{DisplayName: "Packet Captures (*.pcap, *.pcapng)", Pattern: "*.pcap;*.pcapng"},
+		},
+	})
+}
+
 // AnalyzePCAP parses a PCAP file and returns a structured report.
 func (a *App) AnalyzePCAP(path string) (map[string]interface{}, error) {
-	data, err := os.ReadFile(path)
+	fi, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("read PCAP: %w", err)
 	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("path %q is not a regular file", path)
+	}
+	if fi.Size() > maxGUIPcapBytes {
+		return nil, fmt.Errorf("PCAP file exceeds %d byte limit", maxGUIPcapBytes)
+	}
 
 	cap := capture.NewPacketCapture()
-	packets, err := cap.LoadPcapBytes(data)
+	packets, err := cap.LoadPcap(path)
 	if err != nil {
 		return nil, fmt.Errorf("parse PCAP: %w", err)
 	}
@@ -233,23 +254,32 @@ func (a *App) processLivePacket(pkt *capture.ParsedPacket) {
 // StartSniffing begins a live capture on the given interface and streams packets to the GUI.
 func (a *App) StartSniffing(ifaceName string) error {
 	a.mu.Lock()
-	if a.stopChan != nil {
+	if a.cancelSniff != nil {
 		a.mu.Unlock()
 		return fmt.Errorf("sniffing already in progress")
 	}
-	a.stopChan = make(chan struct{})
+	baseCtx := a.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	sniffCtx, cancel := context.WithCancel(baseCtx)
+	a.cancelSniff = cancel
 	a.mu.Unlock()
 
 	go func() {
-		err := a.capture.StartLiveCapture(ifaceName, func(pkt *capture.ParsedPacket) {
-			select {
-			case <-a.stopChan:
-				return
-			default:
-				a.processLivePacket(pkt)
+		defer func() {
+			a.mu.Lock()
+			a.cancelSniff = nil
+			a.mu.Unlock()
+		}()
+		err := a.capture.StartLiveCaptureCtx(sniffCtx, ifaceName, func(pkt *capture.ParsedPacket) bool {
+			if sniffCtx.Err() != nil {
+				return false
 			}
+			a.processLivePacket(pkt)
+			return true
 		})
-		if err != nil {
+		if err != nil && sniffCtx.Err() == nil && a.ctx != nil {
 			runtime.EventsEmit(a.ctx, "sniffing_error", err.Error())
 		}
 	}()
@@ -260,9 +290,10 @@ func (a *App) StartSniffing(ifaceName string) error {
 // StopSniffing stops the current live capture.
 func (a *App) StopSniffing() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.stopChan != nil {
-		close(a.stopChan)
-		a.stopChan = nil
+	cancel := a.cancelSniff
+	a.cancelSniff = nil
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }

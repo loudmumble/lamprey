@@ -100,11 +100,15 @@ func runScan(arguments map[string]interface{}) (string, error) {
 	}
 	sc := scanner.NewScanner().WithDefaults()
 	if rulesPath, _ := arguments["rules_file"].(string); rulesPath != "" {
-		data, err := os.ReadFile(rulesPath)
+		safeRules, err := validateInputPath(rulesPath)
 		if err != nil {
 			return toJSON(map[string]interface{}{"error": err.Error()})
 		}
-		if _, err := sc.LoadRulesYAML(data); err != nil {
+		data, err := os.ReadFile(safeRules)
+		if err != nil {
+			return toJSON(map[string]interface{}{"error": err.Error()})
+		}
+		if _, err := sc.LoadRulesAuto(safeRules, data); err != nil {
 			return toJSON(map[string]interface{}{"error": err.Error()})
 		}
 	}

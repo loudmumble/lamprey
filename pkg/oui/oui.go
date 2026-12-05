@@ -4,8 +4,13 @@
 package oui
 
 import (
+	"bytes"
+	"encoding/csv"
 	"strings"
+	"sync"
 )
+
+var tableMu sync.RWMutex
 
 // table maps the 24-bit OUI (6 uppercase hex chars, no separators) to a vendor.
 // A representative built-in set; extend as needed.
@@ -55,7 +60,36 @@ func Lookup(mac string) string {
 	if len(key) < 6 {
 		return ""
 	}
-	return table[key[:6]]
+	tableMu.RLock()
+	v := table[key[:6]]
+	tableMu.RUnlock()
+	return v
+}
+
+// LoadCSV loads additional OUI,Vendor rows (such as an IEEE OUI export) into
+// the in-memory table, returning the count of entries added/updated.
+func LoadCSV(data []byte) int {
+	r := csv.NewReader(bytes.NewReader(data))
+	r.FieldsPerRecord = -1
+	rows, err := r.ReadAll()
+	if err != nil {
+		return 0
+	}
+	n := 0
+	tableMu.Lock()
+	defer tableMu.Unlock()
+	for _, row := range rows {
+		if len(row) < 2 {
+			continue
+		}
+		prefix := normalize(strings.TrimSpace(row[0]))
+		vendor := strings.TrimSpace(row[1])
+		if len(prefix) == 6 && vendor != "" {
+			table[prefix] = vendor
+			n++
+		}
+	}
+	return n
 }
 
 // IsLocallyAdministered reports whether the MAC is locally administered (the
