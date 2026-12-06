@@ -105,7 +105,13 @@ func ParseSuricataRule(line string) (Signature, bool, error) {
 	}
 
 	sig := Signature{Pattern: pat, Severity: "medium"}
-	sig.Nocase = strings.Contains(body, "nocase")
+	// Check option tokens so "nocase" inside msg:"..." does not false-trigger.
+	for _, tok := range tokenizeOptions(body) {
+		if tok.key == "nocase" {
+			sig.Nocase = true
+			break
+		}
+	}
 	if m := msgRe.FindStringSubmatch(body); m != nil {
 		sig.Name = m[1]
 		sig.Description = m[1]

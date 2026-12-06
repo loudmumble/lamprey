@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"io"
 	"strconv"
 	"strings"
@@ -136,9 +137,9 @@ func parseOne(r *bufio.Reader) (*Message, bool) {
 		return m, false
 	}
 	enc := strings.ToLower(strings.TrimSpace(m.Header("content-encoding")))
-	decoded := decodeContentEncoding(enc, body)
+	decoded, decompressed := decodeContentEncoding(enc, body)
 	m.Body = decoded
-	m.Decoded = chunked || ((enc == "gzip" || enc == "deflate") && len(decoded) > 0)
+	m.Decoded = chunked || decompressed
 	return m, true
 }
 
@@ -147,16 +148,16 @@ func readBody(r *bufio.Reader, m *Message) ([]byte, bool) {
 		return readChunked(r)
 	}
 	if cl := m.Header("content-length"); cl != "" {
-		n, err := strconv.Atoi(cl)
+		n, err := strconv.ParseInt(strings.TrimSpace(cl), 10, 64)
 		if err != nil || n < 0 {
 			return nil, true
 		}
 		if n > MaxBodyBytes {
 			n = MaxBodyBytes
 		}
-		buf := make([]byte, n)
-		read, _ := io.ReadFull(r, buf)
-		return buf[:read], true
+		// Stream-read up to n bytes instead of eagerly pre-allocating n bytes.
+		buf, _ := io.ReadAll(io.LimitReader(r, n))
+		return buf, true
 	}
 	// No framing: requests have no body; responses without length read to EOF
 	// only when the connection closes — for safety we don't drain here.
@@ -176,47 +177,57 @@ func readChunked(r *bufio.Reader) ([]byte, bool) {
 			sizeStr = sizeStr[:i]
 		}
 		size, err := strconv.ParseInt(strings.TrimSpace(sizeStr), 16, 64)
-		if err != nil {
+		if err != nil || size < 0 {
 			return out.Bytes(), true
 		}
 		if size == 0 {
 			readLine(r) // trailing CRLF
 			break
 		}
-		if out.Len()+int(size) > MaxBodyBytes {
-			size = int64(MaxBodyBytes - out.Len())
+		remaining := int64(MaxBodyBytes - out.Len())
+		if remaining <= 0 {
+			break
 		}
-		chunk := make([]byte, size)
-		if _, err := io.ReadFull(r, chunk); err != nil {
-			out.Write(chunk)
+		if size > remaining {
+			size = remaining
+		}
+		n, copyErr := io.Copy(&out, io.LimitReader(r, size))
+		if copyErr != nil || n < size {
 			return out.Bytes(), true
 		}
-		out.Write(chunk)
 		readLine(r) // CRLF after chunk
 	}
 	return out.Bytes(), true
 }
 
-func decodeContentEncoding(enc string, body []byte) []byte {
+func decodeContentEncoding(enc string, body []byte) ([]byte, bool) {
 	if len(body) == 0 {
-		return body
+		return body, false
 	}
 	switch strings.ToLower(strings.TrimSpace(enc)) {
 	case "gzip":
 		if zr, err := gzip.NewReader(bytes.NewReader(body)); err == nil {
 			defer zr.Close()
 			if dec, err := io.ReadAll(io.LimitReader(zr, MaxBodyBytes)); err == nil {
-				return dec
+				return dec, true
 			}
 		}
 	case "deflate":
-		zr := flate.NewReader(bytes.NewReader(body))
-		defer zr.Close()
-		if dec, err := io.ReadAll(io.LimitReader(zr, MaxBodyBytes)); err == nil {
-			return dec
+		// RFC 9110: HTTP "deflate" uses zlib framing (RFC 1950); fall back to
+		// raw deflate (RFC 1951) for non-compliant servers.
+		if zr, err := zlib.NewReader(bytes.NewReader(body)); err == nil {
+			defer zr.Close()
+			if dec, err := io.ReadAll(io.LimitReader(zr, MaxBodyBytes)); err == nil {
+				return dec, true
+			}
+		}
+		fr := flate.NewReader(bytes.NewReader(body))
+		defer fr.Close()
+		if dec, err := io.ReadAll(io.LimitReader(fr, MaxBodyBytes)); err == nil && len(dec) > 0 {
+			return dec, true
 		}
 	}
-	return body
+	return body, false
 }
 
 func readLine(r *bufio.Reader) (string, error) {

@@ -14,6 +14,7 @@ import (
 // Content is one content match within a Rule, with its modifiers.
 type Content struct {
 	Pattern     []byte
+	Negated     bool // content:!"..." — pattern must NOT appear in the window
 	Nocase      bool
 	Offset      int // absolute start (bytes from payload start)
 	Depth       int // 0 = unlimited; match must end within Offset+Depth
@@ -25,14 +26,19 @@ type Content struct {
 
 // Rule is a compiled multi-criteria signature.
 type Rule struct {
-	Name          string
-	SID           int
-	Severity      string
-	Contents      []Content
-	PCRE          *regexp.Regexp
-	FlowbitsIsset []string // all must be set for the rule to fire
-	FlowbitsSet   []string // set when the rule's content/pcre criteria match
-	NoAlert       bool     // flowbits:noalert — match (set bits) but don't report
+	Name             string
+	SID              int
+	Severity         string
+	Header           *RuleHeader // optional L3/L4 header constraints
+	Contents         []Content
+	PCRE             *regexp.Regexp   // first PCRE (retained for backward compatibility)
+	PCREs            []*regexp.Regexp // all PCREs (every one must match)
+	FlowbitsIsset    []string         // all must be set for the rule to fire
+	FlowbitsIsNotSet []string         // none may be set for the rule to fire
+	FlowbitsSet      []string         // set when the rule's content/pcre criteria match
+	FlowbitsUnset    []string         // cleared when the rule's criteria match
+	FlowbitsToggle   []string         // inverted when the rule's criteria match
+	NoAlert          bool             // flowbits:noalert — match (set bits) but don't report
 }
 
 // RuleHit is a reported rule match.
@@ -43,96 +49,175 @@ type RuleHit struct {
 	Offset   int    `json:"offset"`
 }
 
-// matchContents checks all content modifiers in order against payload, returning
-// the end offset of the last match and whether all matched.
+// DefaultMaxFlowbitsFlows caps the number of tracked flowbit flow keys to
+// prevent unbounded memory growth during long-running captures.
+const DefaultMaxFlowbitsFlows = 10_000
+
+// matchContents checks all content modifiers in order against payload,
+// backtracking across multiple occurrences of earlier contents if a later
+// relative constraint (distance/within) fails.
 func (r *Rule) matchContents(payload []byte) (int, bool) {
-	prevEnd := 0
-	firstOffset := -1
-	for i, c := range r.Contents {
-		hay, needle := payload, c.Pattern
+	if len(r.Contents) == 0 {
+		return 0, true
+	}
+	var lowerPayload []byte
+	for _, c := range r.Contents {
 		if c.Nocase {
-			hay, needle = bytes.ToLower(payload), bytes.ToLower(c.Pattern)
-		}
-		start := c.Offset
-		if i > 0 && c.HasDistance {
-			start = prevEnd + c.Distance
-		}
-		if start < 0 {
-			start = 0
-		}
-		if start > len(hay) {
-			return 0, false
-		}
-		// Upper bound on where the match may end.
-		limit := len(hay)
-		if c.HasWithin {
-			limit = prevEnd + c.Distance + c.Within
-		} else if c.Depth > 0 {
-			limit = c.Offset + c.Depth
-		}
-		if limit > len(hay) {
-			limit = len(hay)
-		}
-		if start > limit {
-			return 0, false
-		}
-		idx := bytes.Index(hay[start:limit], needle)
-		if idx < 0 {
-			return 0, false
-		}
-		matchStart := start + idx
-		prevEnd = matchStart + len(needle)
-		if firstOffset < 0 {
-			firstOffset = matchStart
+			lowerPayload = toLower(payload)
+			break
 		}
 	}
-	if firstOffset < 0 {
-		firstOffset = 0
+	return r.matchContentAt(payload, lowerPayload, 0, 0)
+}
+
+func (r *Rule) matchContentAt(payload, lowerPayload []byte, idx, prevEnd int) (int, bool) {
+	if idx >= len(r.Contents) {
+		return 0, true
 	}
-	return firstOffset, true
+	c := r.Contents[idx]
+	hay, needle := payload, c.Pattern
+	if c.Nocase {
+		hay, needle = lowerPayload, toLower(c.Pattern)
+	}
+	if len(needle) == 0 {
+		return r.matchContentAt(payload, lowerPayload, idx+1, prevEnd)
+	}
+
+	start := c.Offset
+	if idx > 0 && (c.HasDistance || c.HasWithin) {
+		start = prevEnd + c.Distance
+	}
+	if start < 0 {
+		start = 0
+	}
+	if start > len(hay) {
+		return 0, false
+	}
+	limit := len(hay)
+	if c.HasWithin {
+		limit = prevEnd + c.Distance + c.Within
+	} else if c.Depth > 0 {
+		limit = c.Offset + c.Depth
+	}
+	if limit > len(hay) {
+		limit = len(hay)
+	}
+	if start > limit {
+		if c.Negated {
+			// Empty window cannot contain negated pattern; continue with prevEnd unchanged.
+			return r.matchContentAt(payload, lowerPayload, idx+1, prevEnd)
+		}
+		return 0, false
+	}
+
+	if c.Negated {
+		if bytes.Index(hay[start:limit], needle) >= 0 {
+			return 0, false
+		}
+		return r.matchContentAt(payload, lowerPayload, idx+1, prevEnd)
+	}
+
+	searchPos := start
+	for searchPos <= limit-len(needle) {
+		rel := bytes.Index(hay[searchPos:limit], needle)
+		if rel < 0 {
+			return 0, false
+		}
+		matchStart := searchPos + rel
+		matchEnd := matchStart + len(needle)
+		if idx == len(r.Contents)-1 {
+			return matchStart, true
+		}
+		if _, ok := r.matchContentAt(payload, lowerPayload, idx+1, matchEnd); ok {
+			return matchStart, true
+		}
+		searchPos = matchStart + 1
+	}
+	return 0, false
 }
 
 // RuleEngine evaluates advanced rules with per-flow flowbits state.
 type RuleEngine struct {
-	Rules []Rule
-	mu    sync.Mutex
-	flows map[string]map[string]bool // flowKey -> set flowbits
+	Rules    []Rule
+	MaxFlows int
+	mu       sync.Mutex
+	flows    map[string]map[string]bool // flowKey -> set flowbits
+	order    []string
 }
 
 // NewRuleEngine creates an engine.
 func NewRuleEngine() *RuleEngine {
-	return &RuleEngine{flows: map[string]map[string]bool{}}
+	return &RuleEngine{
+		MaxFlows: DefaultMaxFlowbitsFlows,
+		flows:    map[string]map[string]bool{},
+	}
 }
 
 // AddRule registers a rule.
-func (e *RuleEngine) AddRule(r Rule) { e.Rules = append(e.Rules, r) }
+func (e *RuleEngine) AddRule(r Rule) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.Rules = append(e.Rules, r)
+}
 
 // Count returns the number of rules.
-func (e *RuleEngine) Count() int { return len(e.Rules) }
+func (e *RuleEngine) Count() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.Rules)
+}
 
-func (e *RuleEngine) bits(flowKey string) map[string]bool {
-	if e.flows[flowKey] == nil {
-		e.flows[flowKey] = map[string]bool{}
+func (e *RuleEngine) getOrCreateBitsLocked(flowKey string) map[string]bool {
+	if st := e.flows[flowKey]; st != nil {
+		return st
 	}
-	return e.flows[flowKey]
+	maxFlows := e.MaxFlows
+	if maxFlows <= 0 {
+		maxFlows = DefaultMaxFlowbitsFlows
+	}
+	if len(e.flows) >= maxFlows && len(e.order) > 0 {
+		oldest := e.order[0]
+		e.order = e.order[1:]
+		delete(e.flows, oldest)
+	}
+	st := map[string]bool{}
+	e.flows[flowKey] = st
+	e.order = append(e.order, flowKey)
+	return st
 }
 
 // Scan evaluates every rule against payload in the context of flowKey (for
-// flowbits state). Rules whose criteria match set their flowbits; matches that
-// are not noalert and satisfy flowbits-isset are returned.
+// flowbits state) without L3/L4 header filtering.
 func (e *RuleEngine) Scan(payload []byte, flowKey string) []RuleHit {
+	return e.ScanWithMeta(payload, flowKey, nil)
+}
+
+// ScanWithMeta evaluates every rule against payload, enforcing Rule.Header
+// constraints against meta when both are non-nil.
+func (e *RuleEngine) ScanWithMeta(payload []byte, flowKey string, meta *PacketMeta) []RuleHit {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	state := e.bits(flowKey)
+	state := e.flows[flowKey] // read-only lookup until a rule modifies a bit
 
 	var hits []RuleHit
 	for _, r := range e.Rules {
-		// flowbits:isset preconditions.
+		if !r.Header.Matches(meta) {
+			continue
+		}
+		// flowbits:isset / isnotset preconditions.
 		ok := true
 		for _, b := range r.FlowbitsIsset {
-			if !state[b] {
+			if state == nil || !state[b] {
 				ok = false
 				break
+			}
+		}
+		if ok {
+			for _, b := range r.FlowbitsIsNotSet {
+				if state != nil && state[b] {
+					ok = false
+					break
+				}
 			}
 		}
 		if !ok {
@@ -142,15 +227,39 @@ func (e *RuleEngine) Scan(payload []byte, flowKey string) []RuleHit {
 		if len(r.Contents) > 0 {
 			offset, matched = r.matchContents(payload)
 		}
-		if matched && r.PCRE != nil {
-			matched = r.PCRE.Match(payload)
+		if matched {
+			if len(r.PCREs) > 0 {
+				for _, re := range r.PCREs {
+					if re != nil && !re.Match(payload) {
+						matched = false
+						break
+					}
+				}
+			} else if r.PCRE != nil {
+				matched = r.PCRE.Match(payload)
+			}
 		}
 		if !matched {
 			continue
 		}
-		// Criteria satisfied: apply flowbits sets.
-		for _, b := range r.FlowbitsSet {
-			state[b] = true
+		// Criteria satisfied: apply flowbits mutations.
+		if len(r.FlowbitsSet) > 0 || len(r.FlowbitsUnset) > 0 || len(r.FlowbitsToggle) > 0 {
+			if state == nil {
+				state = e.getOrCreateBitsLocked(flowKey)
+			}
+			for _, b := range r.FlowbitsSet {
+				state[b] = true
+			}
+			for _, b := range r.FlowbitsUnset {
+				delete(state, b)
+			}
+			for _, b := range r.FlowbitsToggle {
+				if state[b] {
+					delete(state, b)
+				} else {
+					state[b] = true
+				}
+			}
 		}
 		if r.NoAlert {
 			continue
@@ -165,4 +274,5 @@ func (e *RuleEngine) Reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.flows = map[string]map[string]bool{}
+	e.order = nil
 }

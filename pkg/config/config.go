@@ -46,6 +46,7 @@ type LampreyConfig struct {
 	OutputFormat     OutputFormat `yaml:"output_format" json:"output_format"`
 	PcapPath         string       `yaml:"pcap_path" json:"pcap_path"`
 	MaxPackets       int          `yaml:"max_packets" json:"max_packets"`
+	MaxPacketsSet    bool         `yaml:"-" json:"-"` // true only when max_packets was explicitly set in YAML
 	AnomalyThreshold float64      `yaml:"anomaly_threshold" json:"anomaly_threshold"`
 	CredentialScan   bool         `yaml:"credential_scan" json:"credential_scan"`
 	WSHost           string       `yaml:"ws_host" json:"ws_host"`
@@ -77,6 +78,12 @@ func LoadConfig(path string) (*LampreyConfig, error) {
 	cfg := DefaultConfig()
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	var raw map[string]interface{}
+	if yaml.Unmarshal(data, &raw) == nil {
+		if _, ok := raw["max_packets"]; ok {
+			cfg.MaxPacketsSet = true
+		}
 	}
 	if cfg.OutputFormat != "" && !cfg.OutputFormat.IsValid() {
 		return nil, fmt.Errorf("invalid output_format %q", cfg.OutputFormat)

@@ -11,13 +11,18 @@ import (
 	"github.com/loudmumble/syscalld/sensors"
 )
 
+const maxAttrEntries = 20_000
+
 // Attributor maps live flow 5-tuples to the owning process using syscalld's
 // network sensor (/proc/net + socket-inode→PID attribution, or eBPF as root).
 type Attributor struct {
-	sensor *sensors.NetworkSensor
-	mu     sync.RWMutex
-	table  map[string]Proc
-	stop   chan struct{}
+	sensor    *sensors.NetworkSensor
+	mu        sync.RWMutex
+	table     map[string]Proc
+	order     []string
+	stop      chan struct{}
+	stopOnce  sync.Once
+	startOnce sync.Once
 }
 
 // New creates a syscalld-backed attributor.
@@ -34,9 +39,12 @@ func (a *Attributor) Available() bool { return true }
 
 // Start begins polling the network sensor and updating the attribution table.
 func (a *Attributor) Start(ctx context.Context) error {
-	a.sensor.Start(&core.SensorFilter{})
-	go a.loop(ctx)
-	return nil
+	var startErr error
+	a.startOnce.Do(func() {
+		a.sensor.Start(&core.SensorFilter{})
+		go a.loop(ctx)
+	})
+	return startErr
 }
 
 func (a *Attributor) loop(ctx context.Context) {
@@ -61,9 +69,20 @@ func (a *Attributor) loop(ctx context.Context) {
 // ingest records both directions of a network event in the table.
 func (a *Attributor) ingest(ne *core.NetworkEvent) {
 	p := Proc{PID: ne.PID, Comm: ne.Comm, UID: ne.UID}
+	k1 := flowKey(ne.SAddr, ne.SPort, ne.DAddr, ne.DPort)
+	k2 := flowKey(ne.DAddr, ne.DPort, ne.SAddr, ne.SPort)
 	a.mu.Lock()
-	a.table[flowKey(ne.SAddr, ne.SPort, ne.DAddr, ne.DPort)] = p
-	a.table[flowKey(ne.DAddr, ne.DPort, ne.SAddr, ne.SPort)] = p
+	for _, k := range []string{k1, k2} {
+		if _, exists := a.table[k]; !exists {
+			if len(a.table) >= maxAttrEntries && len(a.order) > 0 {
+				oldest := a.order[0]
+				a.order = a.order[1:]
+				delete(a.table, oldest)
+			}
+			a.order = append(a.order, k)
+		}
+		a.table[k] = p
+	}
 	a.mu.Unlock()
 }
 
@@ -80,8 +99,10 @@ func (a *Attributor) Lookup(srcIP string, srcPort int, dstIP string, dstPort int
 	return Proc{}, false
 }
 
-// Stop halts polling.
+// Stop halts polling. Safe to call multiple times.
 func (a *Attributor) Stop() {
-	close(a.stop)
-	a.sensor.Stop()
+	a.stopOnce.Do(func() {
+		close(a.stop)
+		a.sensor.Stop()
+	})
 }

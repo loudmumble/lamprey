@@ -112,9 +112,16 @@ func (h *HostProfile) UpdateTiming(timestamp float64) {
 	h.TotalPackets++
 }
 
-// AddTTL records a TTL observation and updates OS hints.
+const (
+	maxTTLHistory   = 32
+	DefaultMaxHosts = 50_000
+)
+
+// AddTTL records a TTL observation (bounded to avoid unbounded growth) and updates OS hints.
 func (h *HostProfile) AddTTL(ttl int) {
-	h.TTLValues = append(h.TTLValues, ttl)
+	if len(h.TTLValues) < maxTTLHistory {
+		h.TTLValues = append(h.TTLValues, ttl)
+	}
 	osGuess := GuessOS(ttl)
 	for _, hint := range h.OSHints {
 		if hint == osGuess {
@@ -122,6 +129,31 @@ func (h *HostProfile) AddTTL(ttl int) {
 		}
 	}
 	h.OSHints = append(h.OSHints, osGuess)
+}
+
+func (h *HostProfile) clone() *HostProfile {
+	if h == nil {
+		return nil
+	}
+	cp := &HostProfile{
+		IP:           h.IP,
+		Services:     make(map[int]*ServiceInfo, len(h.Services)),
+		OSHints:      append([]string(nil), h.OSHints...),
+		TTLValues:    append([]int(nil), h.TTLValues...),
+		MACAddress:   h.MACAddress,
+		FirstSeen:    h.FirstSeen,
+		LastSeen:     h.LastSeen,
+		TotalPackets: h.TotalPackets,
+		Peers:        make(map[string]bool, len(h.Peers)),
+	}
+	for p, s := range h.Services {
+		sc := *s
+		cp.Services[p] = &sc
+	}
+	for peer, v := range h.Peers {
+		cp.Peers[peer] = v
+	}
+	return cp
 }
 
 // Summary returns a structured summary of this host.
@@ -162,14 +194,17 @@ func (h *HostProfile) Summary() map[string]interface{} {
 
 // TargetIdentifier builds host profiles from observed network traffic.
 type TargetIdentifier struct {
-	Hosts map[string]*HostProfile
-	mu    sync.Mutex
+	Hosts    map[string]*HostProfile
+	MaxHosts int
+	order    []string
+	mu       sync.Mutex
 }
 
 // NewTargetIdentifier creates a new target identifier.
 func NewTargetIdentifier() *TargetIdentifier {
 	return &TargetIdentifier{
-		Hosts: make(map[string]*HostProfile),
+		Hosts:    make(map[string]*HostProfile),
+		MaxHosts: DefaultMaxHosts,
 	}
 }
 
@@ -224,27 +259,27 @@ func (t *TargetIdentifier) ProcessMany(packets []*capture.ParsedPacket) map[stri
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	result := make(map[string]*HostProfile)
+	result := make(map[string]*HostProfile, len(t.Hosts))
 	for k, v := range t.Hosts {
-		result[k] = v
+		result[k] = v.clone()
 	}
 	return result
 }
 
-// GetHost gets a host profile by IP.
+// GetHost gets a snapshot of a host profile by IP.
 func (t *TargetIdentifier) GetHost(ip string) *HostProfile {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.Hosts[ip]
+	return t.Hosts[ip].clone()
 }
 
-// GetAllHosts returns all discovered host profiles.
+// GetAllHosts returns snapshots of all discovered host profiles.
 func (t *TargetIdentifier) GetAllHosts() []*HostProfile {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	hosts := make([]*HostProfile, 0, len(t.Hosts))
 	for _, h := range t.Hosts {
-		hosts = append(hosts, h)
+		hosts = append(hosts, h.clone())
 	}
 	return hosts
 }
@@ -262,10 +297,11 @@ func (t *TargetIdentifier) GetServicesByPort(port int) []struct {
 	}
 	for ip, host := range t.Hosts {
 		if svc, ok := host.Services[port]; ok {
+			sc := *svc
 			results = append(results, struct {
 				IP      string
 				Service *ServiceInfo
-			}{IP: ip, Service: svc})
+			}{IP: ip, Service: &sc})
 		}
 	}
 	return results
@@ -276,13 +312,24 @@ func (t *TargetIdentifier) Reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.Hosts = make(map[string]*HostProfile)
+	t.order = nil
 }
 
 func (t *TargetIdentifier) getOrCreate(ip string) *HostProfile {
 	if h, ok := t.Hosts[ip]; ok {
 		return h
 	}
+	maxH := t.MaxHosts
+	if maxH <= 0 {
+		maxH = DefaultMaxHosts
+	}
+	if len(t.Hosts) >= maxH && len(t.order) > 0 {
+		oldest := t.order[0]
+		t.order = t.order[1:]
+		delete(t.Hosts, oldest)
+	}
 	h := NewHostProfile(ip)
 	t.Hosts[ip] = h
+	t.order = append(t.order, ip)
 	return h
 }

@@ -7,9 +7,13 @@ package flow
 import (
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/loudmumble/lamprey/pkg/capture"
 )
+
+// DefaultMaxFlows bounds tracked flows to prevent unbounded memory growth.
+const DefaultMaxFlows = 50_000
 
 // Flow is one bidirectional conversation. The initiator (first packet seen) is
 // recorded as Src; "Tx" counts initiator->responder, "Rx" the reverse.
@@ -59,13 +63,18 @@ func (f *Flow) Summary() map[string]interface{} {
 
 // Tracker accumulates flows.
 type Tracker struct {
-	flows map[string]*Flow
-	order []string
+	mu       sync.Mutex
+	MaxFlows int
+	flows    map[string]*Flow
+	order    []string
 }
 
 // NewTracker creates a flow tracker.
 func NewTracker() *Tracker {
-	return &Tracker{flows: make(map[string]*Flow)}
+	return &Tracker{
+		MaxFlows: DefaultMaxFlows,
+		flows:    make(map[string]*Flow),
+	}
 }
 
 func proto(p *capture.ParsedPacket) string {
@@ -100,8 +109,20 @@ func (t *Tracker) Add(p *capture.ParsedPacket) {
 	pr := proto(p)
 	key, _ := canonicalKey(pr, p.IP.SrcIP, sp, p.IP.DstIP, dp)
 
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	f := t.flows[key]
 	if f == nil {
+		maxF := t.MaxFlows
+		if maxF <= 0 {
+			maxF = DefaultMaxFlows
+		}
+		if len(t.flows) >= maxF && len(t.order) > 0 {
+			oldest := t.order[0]
+			t.order = t.order[1:]
+			delete(t.flows, oldest)
+		}
 		f = &Flow{
 			Proto: pr, SrcIP: p.IP.SrcIP, SrcPort: sp,
 			DstIP: p.IP.DstIP, DstPort: dp,
@@ -143,9 +164,21 @@ func (t *Tracker) AddMany(packets []*capture.ParsedPacket) {
 
 // Flows returns all flows in first-seen order.
 func (t *Tracker) Flows() []*Flow {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	out := make([]*Flow, 0, len(t.flows))
 	for _, k := range t.order {
-		out = append(out, t.flows[k])
+		if f, ok := t.flows[k]; ok {
+			out = append(out, f)
+		}
 	}
 	return out
+}
+
+// Reset clears all accumulated flow state.
+func (t *Tracker) Reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.flows = make(map[string]*Flow)
+	t.order = nil
 }

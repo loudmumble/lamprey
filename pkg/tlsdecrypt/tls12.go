@@ -98,6 +98,9 @@ func newStream12(suite int, masterSecret, clientRandom, serverRandom []byte, ser
 // Decrypt decrypts a TLS 1.2 GCM record. recordHeader is the 5-byte header;
 // record is the fragment (8-byte explicit nonce || ciphertext || 16-byte tag).
 func (s *Stream12) Decrypt(seq uint64, recordHeader, record []byte) ([]byte, error) {
+	if len(recordHeader) < 3 {
+		return nil, fmt.Errorf("tlsdecrypt: TLS 1.2 record header too short")
+	}
 	if len(record) < 8+16 {
 		return nil, fmt.Errorf("tlsdecrypt: TLS 1.2 record too short")
 	}
@@ -106,8 +109,8 @@ func (s *Stream12) Decrypt(seq uint64, recordHeader, record []byte) ([]byte, err
 	nonce := append(append([]byte{}, s.fixedIV...), explicit...)
 
 	plen := len(ct) - 16
-	if plen < 0 {
-		return nil, fmt.Errorf("tlsdecrypt: ciphertext shorter than tag")
+	if plen < 0 || plen > 65535 {
+		return nil, fmt.Errorf("tlsdecrypt: invalid TLS 1.2 plaintext length %d", plen)
 	}
 	var aad []byte
 	aad = binary.BigEndian.AppendUint64(aad, seq)

@@ -5,12 +5,16 @@ package alert
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -63,7 +67,11 @@ func cefSeverity(sev string) int {
 }
 
 func cefEscape(s string) string {
-	return strings.NewReplacer("\\", "\\\\", "|", "\\|", "=", "\\=", "\n", " ").Replace(s)
+	return strings.NewReplacer("\\", "\\\\", "|", "\\|", "=", "\\=", "\r", " ", "\n", " ").Replace(s)
+}
+
+func cefKey(k string) string {
+	return strings.NewReplacer(" ", "_", "\t", "_", "\r", "", "\n", "", "=", "_", "|", "_", "\\", "_").Replace(k)
 }
 
 // CEF renders the event in ArcSight Common Event Format.
@@ -77,7 +85,7 @@ func (e Event) CEF() string {
 	}
 	ext = append(ext, "cat="+cefEscape(e.Category))
 	for _, k := range sortedKeys(e.Fields) {
-		ext = append(ext, cefEscape(k)+"="+cefEscape(e.Fields[k]))
+		ext = append(ext, cefKey(k)+"="+cefEscape(e.Fields[k]))
 	}
 	name := e.Name
 	if name == "" {
@@ -88,30 +96,38 @@ func (e Event) CEF() string {
 		cefSeverity(e.Severity), strings.Join(ext, " "))
 }
 
+func leefHeaderEscape(s string) string {
+	return strings.NewReplacer("|", " ", "\t", " ", "\r", " ", "\n", " ").Replace(s)
+}
+
+func leefValueEscape(s string) string {
+	return strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(s)
+}
+
 // LEEF renders the event in QRadar LEEF 2.0 (tab-delimited attributes).
 func (e Event) LEEF() string {
 	attrs := []string{
-		"cat=" + e.Category,
-		"sev=" + e.Severity,
+		"cat=" + leefValueEscape(e.Category),
+		"sev=" + leefValueEscape(e.Severity),
 	}
 	if e.Src != "" {
-		attrs = append(attrs, "src="+e.Src)
+		attrs = append(attrs, "src="+leefValueEscape(e.Src))
 	}
 	if e.Dst != "" {
-		attrs = append(attrs, "dst="+e.Dst)
+		attrs = append(attrs, "dst="+leefValueEscape(e.Dst))
 	}
 	if e.Message != "" {
-		attrs = append(attrs, "msg="+strings.ReplaceAll(e.Message, "\t", " "))
+		attrs = append(attrs, "msg="+leefValueEscape(e.Message))
 	}
 	for _, k := range sortedKeys(e.Fields) {
-		attrs = append(attrs, k+"="+e.Fields[k])
+		attrs = append(attrs, leefHeaderEscape(k)+"="+leefValueEscape(e.Fields[k]))
 	}
 	eventID := e.Name
 	if eventID == "" {
 		eventID = e.Category
 	}
 	return fmt.Sprintf("LEEF:2.0|%s|%s|%s|%s|\t|%s",
-		vendor, product, version, eventID, strings.Join(attrs, "\t"))
+		vendor, product, version, leefHeaderEscape(eventID), strings.Join(attrs, "\t"))
 }
 
 func syslogSeverity(sev string) int {
@@ -129,6 +145,18 @@ func syslogSeverity(sev string) int {
 	}
 }
 
+func syslogToken(s string) string {
+	s = strings.NewReplacer(" ", "_", "\t", "_", "\r", "", "\n", "").Replace(strings.TrimSpace(s))
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func syslogMsg(s string) string {
+	return strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
+}
+
 // Syslog renders an RFC 5424 syslog line (facility local0).
 func (e Event) Syslog(hostname string) string {
 	const facility = 16 // local0
@@ -137,14 +165,12 @@ func (e Event) Syslog(hostname string) string {
 	if e.Time.IsZero() {
 		ts = time.Now().UTC().Format(time.RFC3339)
 	}
-	if hostname == "" {
-		hostname = "-"
-	}
+	hostname = syslogToken(hostname)
 	msg := e.Message
 	if msg == "" {
 		msg = e.Name
 	}
-	return fmt.Sprintf("<%d>1 %s %s %s - %s - %s", pri, ts, hostname, product, e.Category, msg)
+	return fmt.Sprintf("<%d>1 %s %s %s - %s - %s", pri, ts, hostname, product, syslogToken(e.Category), syslogMsg(msg))
 }
 
 // Format encodes an event in the named format.
@@ -178,31 +204,99 @@ func (s *WriterSink) Emit(e Event) error {
 	return err
 }
 
-// WebhookSink POSTs each event as JSON to a URL.
-type WebhookSink struct {
-	URL    string
-	Client *http.Client
+func isBlockedWebhookIP(ip net.IP, blockLoopback bool) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return true
+	}
+	// Block AWS/GCP/Azure IPv6 metadata address fd00:ec2::254
+	if ip.Equal(net.ParseIP("fd00:ec2::254")) {
+		return true
+	}
+	if blockLoopback && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
-// NewWebhookSink creates a webhook sink with a default 5s-timeout client.
-func NewWebhookSink(url string) *WebhookSink {
-	return &WebhookSink{URL: url, Client: &http.Client{Timeout: 5 * time.Second}}
+func safeWebhookClient(blockLoopback bool) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ipAddr := range ips {
+				if isBlockedWebhookIP(ipAddr.IP, blockLoopback) {
+					return nil, fmt.Errorf("webhook: blocked destination IP %s", ipAddr.IP)
+				}
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("webhook: no IP resolved for %s", host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return fmt.Errorf("webhook: redirects are disabled")
+		},
+	}
+}
+
+// WebhookSink POSTs each event as JSON to a URL.
+type WebhookSink struct {
+	URL           string
+	Client        *http.Client
+	BlockLoopback bool
+
+	clientMu            sync.Mutex
+	defaultClient       *http.Client
+	defaultClientLocked bool
+}
+
+// NewWebhookSink creates a webhook sink with a default 5s-timeout SSRF-hardened client.
+func NewWebhookSink(rawURL string) *WebhookSink {
+	return &WebhookSink{URL: rawURL}
 }
 
 // Emit POSTs the event as JSON.
 func (s *WebhookSink) Emit(e Event) error {
+	u, err := url.Parse(s.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("webhook: invalid URL %q (only http/https allowed)", s.URL)
+	}
+	client := s.Client
+	if client == nil {
+		s.clientMu.Lock()
+		if s.defaultClient == nil || s.defaultClientLocked != s.BlockLoopback {
+			s.defaultClient = safeWebhookClient(s.BlockLoopback)
+			s.defaultClientLocked = s.BlockLoopback
+		}
+		client = s.defaultClient
+		s.clientMu.Unlock()
+	}
 	body, _ := json.Marshal(e)
 	req, err := http.NewRequest(http.MethodPost, s.URL, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.Client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("webhook returned %d", resp.StatusCode)
 	}

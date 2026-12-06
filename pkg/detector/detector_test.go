@@ -19,15 +19,15 @@ func TestRedactLongString(t *testing.T) {
 
 func TestRedactShortString(t *testing.T) {
 	result := Redact("abc", 4)
-	if result != "abc" {
-		t.Errorf("expected 'abc' unchanged, got %q", result)
+	if result != "***" {
+		t.Errorf("expected short secret fully masked '***', got %q", result)
 	}
 }
 
 func TestRedactExactLength(t *testing.T) {
 	result := Redact("abcd", 4)
-	if result != "abcd" {
-		t.Errorf("expected 'abcd' unchanged, got %q", result)
+	if result != "****" {
+		t.Errorf("expected exact-length secret fully masked '****', got %q", result)
 	}
 }
 

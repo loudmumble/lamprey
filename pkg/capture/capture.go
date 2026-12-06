@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 
 	"github.com/google/gopacket/pcapgo"
@@ -19,8 +20,13 @@ const (
 	PcapMagicLE   = 0xA1B2C3D4
 	PcapMagicBE   = 0xD4C3B2A1
 	PcapMagicNSLE = 0xA1B23C4D
+	PcapMagicNSBE = 0x4D3CB2A1
 	// PcapngMagic is the first 4 bytes of a PCAPNG Section Header Block.
 	PcapngMagic = 0x0A0D0D0A
+
+	// MaxPacketSize bounds the maximum single-packet allocation when reading
+	// untrusted PCAP files, preventing OOM from crafted inclLen headers.
+	MaxPacketSize = 64 << 20 // 64 MiB
 )
 
 // Ethernet constants.
@@ -267,6 +273,9 @@ func (p *ParsedPacket) L4Ports() (src, dst int, ok bool) {
 
 // FormatMAC formats 6 raw bytes as a MAC address string.
 func FormatMAC(raw []byte) string {
+	if len(raw) < 6 {
+		return ""
+	}
 	parts := make([]string, 6)
 	for i, b := range raw[:6] {
 		parts[i] = fmt.Sprintf("%02x", b)
@@ -276,6 +285,9 @@ func FormatMAC(raw []byte) string {
 
 // FormatIP formats 4 raw bytes as a dotted-decimal IP string.
 func FormatIP(raw []byte) string {
+	if len(raw) < 4 {
+		return ""
+	}
 	return fmt.Sprintf("%d.%d.%d.%d", raw[0], raw[1], raw[2], raw[3])
 }
 
@@ -303,7 +315,7 @@ func ParseIPv6Header(data []byte) (hdr *IPHeader, headerLen int, err error) {
 	}
 	payloadLength := int(binary.BigEndian.Uint16(data[4:6]))
 	nextHeader := int(data[6])
-	hopLimit := int(data[8])
+	hopLimit := int(data[7])
 	srcIP := FormatIPv6(data[8:24])  // 16-byte source address at offset 8
 	dstIP := FormatIPv6(data[24:40]) // 16-byte destination address at offset 24
 
@@ -316,12 +328,19 @@ func ParseIPv6Header(data []byte) (hdr *IPHeader, headerLen int, err error) {
 		}
 		nh := int(data[offset])
 		var extLen int
-		if proto == 44 {
+		switch proto {
+		case 44:
 			// Fragment header is a fixed 8 bytes.
 			extLen = 8
-		} else {
+		case 51:
+			// Authentication Header (RFC 4302): length in 32-bit words minus 2.
+			extLen = (int(data[offset+1]) + 2) * 4
+		default:
 			// Hdr Ext Len is in 8-octet units, not counting the first 8 octets.
 			extLen = (int(data[offset+1]) + 1) * 8
+		}
+		if extLen <= 0 || offset+extLen > len(data) {
+			break
 		}
 		offset += extLen
 		proto = nh
@@ -360,6 +379,12 @@ func ParseIPHeader(data []byte) (*IPHeader, error) {
 	if version != 4 {
 		return nil, fmt.Errorf("Not IPv4: version=%d", version)
 	}
+	if ihl < 5 {
+		return nil, fmt.Errorf("invalid IPv4 IHL: %d (must be >= 5)", ihl)
+	}
+	if len(data) < ihl*4 {
+		return nil, fmt.Errorf("IPv4 header truncated: have %d bytes, need %d", len(data), ihl*4)
+	}
 	tos := int(data[1])
 	totalLength := int(binary.BigEndian.Uint16(data[2:4]))
 	identification := int(binary.BigEndian.Uint16(data[4:6]))
@@ -390,6 +415,9 @@ func ParseTCPHeader(data []byte) (*TCPHeader, error) {
 	ackNum := binary.BigEndian.Uint32(data[8:12])
 	dataOffsetFlags := binary.BigEndian.Uint16(data[12:14])
 	dataOffset := int((dataOffsetFlags >> 12) & 0xF)
+	if dataOffset < 5 {
+		return nil, fmt.Errorf("invalid TCP data offset: %d (must be >= 5)", dataOffset)
+	}
 	flags := int(dataOffsetFlags & 0x3F)
 	windowSize := int(binary.BigEndian.Uint16(data[14:16]))
 	checksum := int(binary.BigEndian.Uint16(data[16:18]))
@@ -449,11 +477,22 @@ func NewPacketCapture() *PacketCapture {
 	return &PacketCapture{}
 }
 
-// LoadPcap loads and parses a PCAP file from a file path.
+// LoadPcap loads and parses a PCAP or PCAPNG file from a file path using the
+// streaming reader.
 func (pc *PacketCapture) LoadPcap(path string) ([]*ParsedPacket, error) {
-	// This is handled by LoadPcapBytes after reading the file
-	// The caller should read the file and pass bytes
-	return nil, fmt.Errorf("use LoadPcapBytes for direct byte loading, or use the CLI which reads the file")
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	pc.Packets = nil
+	if err := pc.StreamPackets(f, func(p *ParsedPacket) error {
+		pc.Packets = append(pc.Packets, p)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return pc.Packets, nil
 }
 
 // LoadPcapBytes parses capture data (classic PCAP or PCAPNG) from raw bytes,
@@ -504,6 +543,9 @@ func (pc *PacketCapture) streamLegacy(r io.Reader, fn func(*ParsedPacket) error)
 		nanos = true
 	case PcapMagicBE:
 		byteOrder = binary.BigEndian
+	case PcapMagicNSBE:
+		byteOrder = binary.BigEndian
+		nanos = true
 	default:
 		return fmt.Errorf("Invalid PCAP magic: 0x%08x", magic)
 	}
@@ -529,10 +571,11 @@ func (pc *PacketCapture) streamLegacy(r io.Reader, fn func(*ParsedPacket) error)
 		}
 		tsSec := byteOrder.Uint32(rec[0:4])
 		tsFrac := byteOrder.Uint32(rec[4:8])
-		inclLen := int(byteOrder.Uint32(rec[8:12]))
-		if inclLen < 0 {
-			return fmt.Errorf("invalid record length: %d", inclLen)
+		rawInclLen := byteOrder.Uint32(rec[8:12])
+		if rawInclLen > MaxPacketSize {
+			return fmt.Errorf("invalid record length: %d exceeds max %d", rawInclLen, MaxPacketSize)
 		}
+		inclLen := int(rawInclLen)
 
 		pktData := make([]byte, inclLen)
 		if _, err := io.ReadFull(r, pktData); err != nil {
@@ -588,10 +631,22 @@ func (pc *PacketCapture) parsePacket(data []byte, timestamp float64) *ParsedPack
 	packet.Ethernet = eth
 
 	// Locate the start of the L4 header by parsing the network layer.
+	// Unwrap up to two 802.1Q VLAN tags (including QinQ) if present.
 	ipStart := EthHeaderLen
-	var l4Start int
+	ethertype := eth.Ethertype
+	for tags := 0; tags < 2 && ethertype == EthertypeVLAN; tags++ {
+		if len(data) < ipStart+4 {
+			return packet
+		}
+		ethertype = binary.BigEndian.Uint16(data[ipStart+2 : ipStart+4])
+		ipStart += 4
+	}
+	eth.Ethertype = ethertype
 
-	switch eth.Ethertype {
+	var l4Start int
+	pktEnd := len(data)
+
+	switch ethertype {
 	case EthertypeIPv4:
 		if len(data) < ipStart+20 {
 			return packet
@@ -602,6 +657,9 @@ func (pc *PacketCapture) parsePacket(data []byte, timestamp float64) *ParsedPack
 		}
 		packet.IP = ip
 		l4Start = ipStart + ip.HeaderLengthBytes()
+		if ip.TotalLength >= ip.HeaderLengthBytes() && ipStart+ip.TotalLength < pktEnd {
+			pktEnd = ipStart + ip.TotalLength
+		}
 	case EthertypeIPv6:
 		ip, hdrLen, err := ParseIPv6Header(data[ipStart:])
 		if err != nil {
@@ -609,6 +667,9 @@ func (pc *PacketCapture) parsePacket(data []byte, timestamp float64) *ParsedPack
 		}
 		packet.IP = ip
 		l4Start = ipStart + hdrLen
+		if ip.TotalLength >= 40 && ipStart+ip.TotalLength < pktEnd {
+			pktEnd = ipStart + ip.TotalLength
+		}
 	case EthertypeARP:
 		if arp, err := ParseARP(data[ipStart:]); err == nil {
 			packet.ARP = arp
@@ -618,41 +679,49 @@ func (pc *PacketCapture) parsePacket(data []byte, timestamp float64) *ParsedPack
 		return packet
 	}
 
+	if l4Start > pktEnd {
+		return packet
+	}
+
 	switch packet.IP.Protocol {
 	case ProtoICMP:
-		if len(data) >= l4Start+4 {
-			if icmp, err := ParseICMPHeader(data[l4Start:]); err == nil {
+		if pktEnd >= l4Start+4 {
+			if icmp, err := ParseICMPHeader(data[l4Start:pktEnd]); err == nil {
 				packet.ICMP = icmp
-				if l4Start+4 < len(data) {
-					packet.Payload = data[l4Start+4:]
+				if l4Start+4 < pktEnd {
+					packet.Payload = data[l4Start+4 : pktEnd]
 				}
 			}
 		}
 	case ProtoTCP:
-		if len(data) < l4Start+20 {
+		if pktEnd < l4Start+20 {
 			return packet
 		}
-		tcp, err := ParseTCPHeader(data[l4Start:])
+		tcp, err := ParseTCPHeader(data[l4Start:pktEnd])
 		if err != nil {
 			return packet
 		}
 		packet.TCP = tcp
 		payloadStart := l4Start + tcp.HeaderLengthBytes()
-		if payloadStart < len(data) {
-			packet.Payload = data[payloadStart:]
+		if payloadStart < pktEnd {
+			packet.Payload = data[payloadStart:pktEnd]
 		}
 	case ProtoUDP:
-		if len(data) < l4Start+8 {
+		if pktEnd < l4Start+8 {
 			return packet
 		}
-		udp, err := ParseUDPHeader(data[l4Start:])
+		udp, err := ParseUDPHeader(data[l4Start:pktEnd])
 		if err != nil {
 			return packet
 		}
 		packet.UDP = udp
+		udpEnd := pktEnd
+		if udp.Length >= 8 && l4Start+udp.Length < udpEnd {
+			udpEnd = l4Start + udp.Length
+		}
 		payloadStart := l4Start + 8
-		if payloadStart < len(data) {
-			packet.Payload = data[payloadStart:]
+		if payloadStart < udpEnd {
+			packet.Payload = data[payloadStart:udpEnd]
 		}
 	}
 

@@ -104,8 +104,8 @@ func TestJA4Prefix(t *testing.T) {
 	ch, _ := ParseClientHello(buildClientHello())
 	ja4 := ch.JA4()
 	// t=tcp, 13=TLS1.3 (from supported_versions), d=SNI present,
-	// 03 ciphers (GREASE removed), 06 extensions (GREASE removed), h1 ALPN.
-	wantPrefix := "t13d0306h1_"
+	// 03 ciphers (GREASE removed), 06 extensions (GREASE removed), h2 ALPN (first ALPN value).
+	wantPrefix := "t13d0306h2_"
 	if len(ja4) < len(wantPrefix) || ja4[:len(wantPrefix)] != wantPrefix {
 		t.Errorf("JA4 prefix wrong: %q (want prefix %q)", ja4, wantPrefix)
 	}

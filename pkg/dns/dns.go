@@ -167,12 +167,17 @@ func readRecord(data []byte, offset int) (ResourceRecord, int, error) {
 			rr.Value = v
 		}
 	case TypeTXT:
-		if len(rdata) > 1 {
-			tlen := int(rdata[0])
-			if 1+tlen <= len(rdata) {
-				rr.Value = string(rdata[1 : 1+tlen])
+		var parts []string
+		for off := 0; off < len(rdata); {
+			tlen := int(rdata[off])
+			off++
+			if off+tlen > len(rdata) {
+				break
 			}
+			parts = append(parts, string(rdata[off:off+tlen]))
+			off += tlen
 		}
+		rr.Value = strings.Join(parts, "")
 	}
 	return rr, rdStart + rdLen, nil
 }
@@ -181,12 +186,18 @@ func readRecord(data []byte, offset int) (ResourceRecord, int, error) {
 // returns the dotted name plus the offset just past the name in the wire data
 // (following the first pointer, per the DNS spec).
 func readName(data []byte, offset int) (string, int, error) {
+	const (
+		maxNameLen  = 255 // RFC 1035 §2.3.4
+		maxLabelLen = 63
+		maxJumps    = 128
+	)
 	var labels []string
+	totalLen := 0
+	jumps := 0
 	pos := offset
 	jumped := false
 	afterPtr := offset
-	// Guard against pointer loops.
-	for budget := 0; budget < len(data)+1; budget++ {
+	for {
 		if pos >= len(data) {
 			return "", 0, errShort
 		}
@@ -202,6 +213,10 @@ func readName(data []byte, offset int) (string, int, error) {
 			if pos+1 >= len(data) {
 				return "", 0, errShort
 			}
+			jumps++
+			if jumps > maxJumps {
+				return "", 0, errors.New("dns: name pointer loop")
+			}
 			ptr := (b&0x3F)<<8 | int(data[pos+1])
 			if !jumped {
 				afterPtr = pos + 2
@@ -213,16 +228,25 @@ func readName(data []byte, offset int) (string, int, error) {
 			jumped = true
 			continue
 		}
+		if b&0xC0 != 0 { // RFC 1035: reserved label type bits 01 / 10
+			return "", 0, errors.New("dns: invalid label length bits")
+		}
+		if b > maxLabelLen {
+			return "", 0, errors.New("dns: label too long")
+		}
 		// Normal label.
 		start := pos + 1
 		end := start + b
 		if end > len(data) {
 			return "", 0, errShort
 		}
+		totalLen += b + 1
+		if totalLen > maxNameLen {
+			return "", 0, errors.New("dns: name exceeds 255 bytes")
+		}
 		labels = append(labels, string(data[start:end]))
 		pos = end
 	}
-	return "", 0, errors.New("dns: name pointer loop")
 }
 
 // --- Detection heuristics -------------------------------------------------

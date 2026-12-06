@@ -3,14 +3,26 @@
 package stream
 
 import (
+	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
+)
+
+const (
+	defaultMaxMessageLog = 10_000
+	wsSendQueueSize      = 256
+	wsMaxReadBytes       = 64 * 1024
+	wsWriteTimeout       = 5 * time.Second
 )
 
 // WSMessage is a WebSocket message payload.
@@ -69,18 +81,64 @@ func (c *WSClient) IsSubscribed(event string) bool {
 	return c.Subscriptions[event]
 }
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+type wsConnState struct {
+	conn   *websocket.Conn
+	send   chan []byte
+	mu     sync.RWMutex
+	subs   map[string]bool
+	closed bool
+}
+
+func (c *wsConnState) isSubscribed(event string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.subs) == 0 {
+		return true
+	}
+	return c.subs[event]
+}
+
+func (c *wsConnState) enqueue(msg []byte) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return
+	}
+	select {
+	case c.send <- msg:
+	default:
+		// Slow client queue full: drop message rather than stalling capture.
+	}
+}
+
+func (c *wsConnState) closeSend() {
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.send)
+	}
+	c.mu.Unlock()
+}
+
+type wsControlMsg struct {
+	Action string   `json:"action"` // "subscribe" | "unsubscribe"
+	Events []string `json:"events"`
 }
 
 // StreamServer is a WebSocket-based streaming server.
 type StreamServer struct {
 	Host            string
 	Port            int
+	AuthToken       string   // optional bearer token required on /ws upgrade
+	TLSCertFile     string   // optional TLS certificate file (enables wss://)
+	TLSKeyFile      string   // optional TLS private key file
+	AllowedOrigins  []string // optional explicit origin allowlist
+	ReplayOnConnect bool     // replay buffered messageLog to newly connected clients
+	MaxMessageLog   int
 	clients         map[string]*WSClient
 	messageLog      []*WSMessage
 	running         bool
-	wsConns         map[*websocket.Conn]bool
+	wsConns         map[*websocket.Conn]*wsConnState
 	eventsBroadcast int
 	server          *http.Server
 	mu              sync.Mutex
@@ -89,11 +147,34 @@ type StreamServer struct {
 // NewStreamServer creates a new streaming server.
 func NewStreamServer(host string, port int) *StreamServer {
 	return &StreamServer{
-		Host:    host,
-		Port:    port,
-		clients: make(map[string]*WSClient),
-		wsConns: make(map[*websocket.Conn]bool),
+		Host:          host,
+		Port:          port,
+		MaxMessageLog: defaultMaxMessageLog,
+		clients:       make(map[string]*WSClient),
+		wsConns:       make(map[*websocket.Conn]*wsConnState),
 	}
+}
+
+func (s *StreamServer) checkOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// Non-browser clients (CLI, websocat, Go dialer) omit Origin.
+		return true
+	}
+	for _, allowed := range s.AllowedOrigins {
+		if strings.EqualFold(allowed, origin) {
+			return true
+		}
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	host := u.Hostname()
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 // AddClient registers a new logical client.
@@ -116,12 +197,20 @@ func (s *StreamServer) RemoveClient(clientID string) bool {
 	return false
 }
 
-// Broadcast sends a message to all subscribed clients.
+// Broadcast sends a message to all subscribed clients without holding the
+// server mutex across blocking network writes.
 func (s *StreamServer) Broadcast(message *WSMessage) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	jsonBytes := []byte(message.ToJSON())
 
+	s.mu.Lock()
+	maxLog := s.MaxMessageLog
+	if maxLog <= 0 {
+		maxLog = defaultMaxMessageLog
+	}
 	s.messageLog = append(s.messageLog, message)
+	if len(s.messageLog) > maxLog {
+		s.messageLog = s.messageLog[len(s.messageLog)-maxLog:]
+	}
 	s.eventsBroadcast++
 	var recipients []string
 	for cid, client := range s.clients {
@@ -130,14 +219,17 @@ func (s *StreamServer) Broadcast(message *WSMessage) []string {
 			recipients = append(recipients, cid)
 		}
 	}
+	conns := make([]*wsConnState, 0, len(s.wsConns))
+	for _, st := range s.wsConns {
+		conns = append(conns, st)
+	}
+	s.mu.Unlock()
 
-	// Send to real WebSocket connections
-	jsonMsg := message.ToJSON()
-	for conn := range s.wsConns {
-		if err := conn.WriteMessage(websocket.TextMessage, []byte(jsonMsg)); err != nil {
-			conn.Close()
-			delete(s.wsConns, conn)
+	for _, st := range conns {
+		if !st.isSubscribed(message.Event) {
+			continue
 		}
+		st.enqueue(jsonBytes)
 	}
 
 	return recipients
@@ -191,52 +283,174 @@ func (s *StreamServer) Status() map[string]interface{} {
 	}
 }
 
+func (s *StreamServer) checkAuth(r *http.Request) bool {
+	if s.AuthToken == "" {
+		return true
+	}
+	var got string
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		got = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	} else if q := r.URL.Query().Get("token"); q != "" {
+		got = q
+	}
+	return len(got) == len(s.AuthToken) &&
+		subtle.ConstantTimeCompare([]byte(got), []byte(s.AuthToken)) == 1
+}
+
 func (s *StreamServer) wsHandler(w http.ResponseWriter, r *http.Request) {
-	conn, err := upgrader.Upgrade(w, r, nil)
+	if !s.checkAuth(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	up := websocket.Upgrader{
+		CheckOrigin: s.checkOrigin,
+	}
+	conn, err := up.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("WebSocket upgrade error: %v", err)
 		return
 	}
+	conn.SetReadLimit(wsMaxReadBytes)
+
+	st := &wsConnState{
+		conn: conn,
+		send: make(chan []byte, wsSendQueueSize),
+		subs: make(map[string]bool),
+	}
+
 	s.mu.Lock()
-	s.wsConns[conn] = true
+	s.wsConns[conn] = st
+	var replay [][]byte
+	if s.ReplayOnConnect && len(s.messageLog) > 0 {
+		replay = make([][]byte, 0, len(s.messageLog))
+		for _, m := range s.messageLog {
+			replay = append(replay, []byte(m.ToJSON()))
+		}
+	}
 	s.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for msg := range st.send {
+			_ = conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				_ = conn.Close()
+				return
+			}
+		}
+	}()
+
+	for _, msg := range replay {
+		st.enqueue(msg)
+	}
 
 	defer func() {
 		s.mu.Lock()
 		delete(s.wsConns, conn)
 		s.mu.Unlock()
-		conn.Close()
+		st.closeSend()
+		<-done
+		_ = conn.Close()
 	}()
 
 	for {
-		if _, _, err := conn.ReadMessage(); err != nil {
+		_, payload, err := conn.ReadMessage()
+		if err != nil {
 			break
+		}
+		var ctrl wsControlMsg
+		if json.Unmarshal(payload, &ctrl) == nil && len(ctrl.Events) > 0 {
+			st.mu.Lock()
+			switch strings.ToLower(ctrl.Action) {
+			case "subscribe":
+				for _, ev := range ctrl.Events {
+					st.subs[ev] = true
+				}
+			case "unsubscribe":
+				for _, ev := range ctrl.Events {
+					delete(st.subs, ev)
+				}
+			}
+			st.mu.Unlock()
 		}
 	}
 }
 
 // Start starts the WebSocket server in a background goroutine.
 func (s *StreamServer) Start() map[string]interface{} {
-	s.mu.Lock()
-	s.running = true
-	s.mu.Unlock()
+	if (s.TLSCertFile != "") != (s.TLSKeyFile != "") {
+		err := fmt.Errorf("both tls cert and key files must be specified together")
+		log.Printf("StreamServer TLS config error: %v", err)
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+		info := s.GetServerInfo()
+		info["error"] = err.Error()
+		return info
+	}
+
+	useTLS := s.TLSCertFile != "" && s.TLSKeyFile != ""
+	var tlsCert tls.Certificate
+	if useTLS {
+		var err error
+		tlsCert, err = tls.LoadX509KeyPair(s.TLSCertFile, s.TLSKeyFile)
+		if err != nil {
+			log.Printf("StreamServer TLS load error: %v", err)
+			s.mu.Lock()
+			s.running = false
+			s.mu.Unlock()
+			info := s.GetServerInfo()
+			info["error"] = err.Error()
+			return info
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.wsHandler)
 
-	s.server = &http.Server{
-		Addr:    fmt.Sprintf("%s:%d", s.Host, s.Port),
-		Handler: mux,
+	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Printf("StreamServer bind error on %s: %v", addr, err)
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+		info := s.GetServerInfo()
+		info["error"] = err.Error()
+		return info
 	}
 
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if useTLS {
+		srv.TLSConfig = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{tlsCert},
+		}
+	}
+
+	s.mu.Lock()
+	s.server = srv
+	s.running = true
+	s.mu.Unlock()
+
 	go func() {
-		if err := s.server.ListenAndServe(); err != http.ErrServerClosed {
-			log.Printf("StreamServer error: %v", err)
+		var serveErr error
+		if useTLS {
+			serveErr = srv.ServeTLS(ln, "", "")
+		} else {
+			serveErr = srv.Serve(ln)
+		}
+		if serveErr != nil && serveErr != http.ErrServerClosed {
+			log.Printf("StreamServer error: %v", serveErr)
 		}
 	}()
 
-	// Give server time to bind
-	time.Sleep(50 * time.Millisecond)
 	return s.GetServerInfo()
 }
 
@@ -244,20 +458,22 @@ func (s *StreamServer) Start() map[string]interface{} {
 func (s *StreamServer) Stop() map[string]interface{} {
 	s.mu.Lock()
 	s.running = false
-	s.mu.Unlock()
-
-	if s.server != nil {
-		s.server.Close()
-		s.server = nil
-	}
-
-	s.mu.Lock()
+	srv := s.server
+	s.server = nil
+	conns := make([]*websocket.Conn, 0, len(s.wsConns))
 	for conn := range s.wsConns {
-		conn.Close()
+		conns = append(conns, conn)
 	}
-	s.wsConns = make(map[*websocket.Conn]bool)
+	s.wsConns = make(map[*websocket.Conn]*wsConnState)
 	s.clients = make(map[string]*WSClient)
 	s.mu.Unlock()
+
+	if srv != nil {
+		_ = srv.Close()
+	}
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
 
 	return s.GetServerInfo()
 }

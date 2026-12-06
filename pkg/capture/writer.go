@@ -3,12 +3,14 @@ package capture
 import (
 	"encoding/binary"
 	"io"
+	"sync"
 )
 
 // PcapWriter writes packets in classic little-endian PCAP format (microsecond
 // timestamps, LINKTYPE_ETHERNET). Pure Go — pairs with the reader for testing
 // and lets `lamprey sniff` persist a live capture.
 type PcapWriter struct {
+	mu          sync.Mutex
 	w           io.Writer
 	wroteHeader bool
 }
@@ -21,6 +23,12 @@ func NewPcapWriter(w io.Writer) *PcapWriter {
 // WriteHeader writes the 24-byte global header. Called automatically by
 // WritePacket if not already written.
 func (p *PcapWriter) WriteHeader() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.writeHeaderLocked()
+}
+
+func (p *PcapWriter) writeHeaderLocked() error {
 	if p.wroteHeader {
 		return nil
 	}
@@ -39,7 +47,9 @@ func (p *PcapWriter) WriteHeader() error {
 
 // WritePacket writes one packet record. timestamp is seconds since the epoch.
 func (p *PcapWriter) WritePacket(timestamp float64, data []byte) error {
-	if err := p.WriteHeader(); err != nil {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.writeHeaderLocked(); err != nil {
 		return err
 	}
 	sec := uint32(timestamp)

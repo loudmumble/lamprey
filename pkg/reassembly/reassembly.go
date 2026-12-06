@@ -10,6 +10,7 @@ package reassembly
 import (
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/loudmumble/lamprey/pkg/capture"
 )
@@ -17,6 +18,10 @@ import (
 // DefaultMaxStreamBytes bounds how many payload bytes are buffered per half
 // stream, protecting against unbounded memory growth on long-lived flows.
 const DefaultMaxStreamBytes = 8 << 20 // 8 MiB
+
+// DefaultMaxStreams bounds how many concurrent half-streams are tracked before
+// evicting the oldest entry.
+const DefaultMaxStreams = 10_000
 
 // segment is a captured TCP payload chunk tagged with its sequence number.
 type segment struct {
@@ -61,7 +66,9 @@ func (s *ReassembledStream) FlowKey() string {
 
 // StreamReassembler groups TCP segments into directional streams.
 type StreamReassembler struct {
+	mu             sync.Mutex
 	MaxStreamBytes int
+	MaxStreams     int
 	halves         map[string]*halfStream
 	order          []string // preserve first-seen order for deterministic output
 }
@@ -70,6 +77,7 @@ type StreamReassembler struct {
 func New() *StreamReassembler {
 	return &StreamReassembler{
 		MaxStreamBytes: DefaultMaxStreamBytes,
+		MaxStreams:     DefaultMaxStreams,
 		halves:         make(map[string]*halfStream),
 	}
 }
@@ -80,9 +88,21 @@ func (r *StreamReassembler) AddPacket(p *capture.ParsedPacket) {
 	if p == nil || p.IP == nil || p.TCP == nil {
 		return
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	key := fmt.Sprintf("%s:%d>%s:%d", p.IP.SrcIP, p.TCP.SrcPort, p.IP.DstIP, p.TCP.DstPort)
 	h := r.halves[key]
 	if h == nil {
+		maxStreams := r.MaxStreams
+		if maxStreams <= 0 {
+			maxStreams = DefaultMaxStreams
+		}
+		if len(r.halves) >= maxStreams && len(r.order) > 0 {
+			oldest := r.order[0]
+			r.order = r.order[1:]
+			delete(r.halves, oldest)
+		}
 		h = &halfStream{
 			srcIP: p.IP.SrcIP, dstIP: p.IP.DstIP,
 			srcPort: p.TCP.SrcPort, dstPort: p.TCP.DstPort,
@@ -91,9 +111,20 @@ func (r *StreamReassembler) AddPacket(p *capture.ParsedPacket) {
 		r.order = append(r.order, key)
 	}
 
-	if p.TCP.Flags&capture.TCPSyn != 0 && p.TCP.Flags&capture.TCPAck == 0 {
-		h.isn = p.TCP.SeqNum
-		h.haveISN = true
+	if p.TCP.Flags&capture.TCPSyn != 0 {
+		// If this 4-tuple is being reused after FIN/RST, start fresh so old
+		// segments do not corrupt the new connection.
+		if (h.fin || h.rst) && len(h.segments) > 0 {
+			h.segments = nil
+			h.bytes = 0
+			h.fin = false
+			h.rst = false
+			h.haveISN = false
+		}
+		if !h.haveISN {
+			h.isn = p.TCP.SeqNum
+			h.haveISN = true
+		}
 	}
 	if p.TCP.Flags&capture.TCPFin != 0 {
 		h.fin = true
@@ -131,9 +162,15 @@ func (r *StreamReassembler) AddMany(packets []*capture.ParsedPacket) {
 // Streams assembles and returns every directional stream that carried payload,
 // in first-seen order.
 func (r *StreamReassembler) Streams() []*ReassembledStream {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	var out []*ReassembledStream
 	for _, key := range r.order {
 		h := r.halves[key]
+		if h == nil {
+			continue
+		}
 		if rs := h.assemble(); rs != nil {
 			out = append(out, rs)
 		}
@@ -147,18 +184,29 @@ func (h *halfStream) assemble() *ReassembledStream {
 	}
 	segs := make([]segment, len(h.segments))
 	copy(segs, h.segments)
-	sort.SliceStable(segs, func(i, j int) bool { return segs[i].seq < segs[j].seq })
 
-	base := segs[0].seq
+	var base uint32
 	if h.haveISN {
 		base = h.isn + 1 // data begins one octet past the SYN
+	} else {
+		// Pick the earliest sequence number in modular uint32 order.
+		base = segs[0].seq
+		for _, s := range segs[1:] {
+			if int32(s.seq-base) < 0 {
+				base = s.seq
+			}
+		}
 	}
+
+	sort.SliceStable(segs, func(i, j int) bool {
+		return int32(segs[i].seq-base) < int32(segs[j].seq-base)
+	})
 
 	var buf []byte
 	nextOff := 0
 	hasGaps := false
 	for _, s := range segs {
-		off := int(s.seq - base) // wrap-aware uint32 subtraction
+		off := int(int32(s.seq - base)) // signed 32-bit wrap-aware offset
 		if off < 0 {
 			continue // segment precedes the base (e.g. retransmitted SYN data)
 		}
@@ -194,6 +242,56 @@ func (h *halfStream) assemble() *ReassembledStream {
 
 // Reset clears all accumulated state.
 func (r *StreamReassembler) Reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.halves = make(map[string]*halfStream)
 	r.order = nil
+}
+
+// FlushReady assembles and removes any half-stream that has closed (FIN/RST),
+// reached flushBytes of buffered payload, or been idle for at least
+// idleTimeout seconds relative to now. Designed for bounded-memory live capture.
+func (r *StreamReassembler) FlushReady(now float64, idleTimeout float64, flushBytes int) []*ReassembledStream {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var flushed []*ReassembledStream
+	kept := r.order[:0]
+	for _, key := range r.order {
+		h := r.halves[key]
+		if h == nil {
+			continue
+		}
+		ready := h.fin || h.rst ||
+			(flushBytes > 0 && h.bytes >= flushBytes) ||
+			(idleTimeout > 0 && now > 0 && h.lastSeen > 0 && now-h.lastSeen >= idleTimeout)
+		if !ready {
+			kept = append(kept, key)
+			continue
+		}
+		delete(r.halves, key)
+		if rs := h.assemble(); rs != nil {
+			flushed = append(flushed, rs)
+		}
+	}
+	r.order = kept
+	return flushed
+}
+
+// FlushAll assembles and removes all currently buffered half-streams.
+func (r *StreamReassembler) FlushAll() []*ReassembledStream {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var flushed []*ReassembledStream
+	for _, key := range r.order {
+		if h := r.halves[key]; h != nil {
+			if rs := h.assemble(); rs != nil {
+				flushed = append(flushed, rs)
+			}
+		}
+	}
+	r.halves = make(map[string]*halfStream)
+	r.order = nil
+	return flushed
 }

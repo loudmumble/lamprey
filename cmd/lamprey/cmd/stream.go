@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
@@ -14,10 +15,13 @@ import (
 )
 
 var (
-	streamHost  string
-	streamPort  int
-	streamPcap  string
-	streamIface string
+	streamHost    string
+	streamPort    int
+	streamPcap    string
+	streamIface   string
+	streamToken   string
+	streamTLSCert string
+	streamTLSKey  string
 )
 
 var streamCmd = &cobra.Command{
@@ -28,57 +32,120 @@ var streamCmd = &cobra.Command{
 		"interface with --iface (Linux, requires CAP_NET_RAW).",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		w := cmd.OutOrStdout()
+		if streamPcap != "" && streamIface != "" {
+			return fmt.Errorf("specify either --pcap or --iface, not both")
+		}
 
 		server := stream.NewStreamServer(streamHost, streamPort)
+		tok := streamToken
+		if tok == "" {
+			tok = os.Getenv("LAMPREY_STREAM_TOKEN")
+		}
+		server.AuthToken = tok
+		server.TLSCertFile = streamTLSCert
+		server.TLSKeyFile = streamTLSKey
+		if streamPcap != "" {
+			server.ReplayOnConnect = true
+		}
+
 		info := server.Start()
-		fmt.Fprintf(w, "Streaming server started on ws://%s:%v/ws\n", info["host"], info["port"])
+		if errMsg, ok := info["error"].(string); ok && errMsg != "" {
+			return fmt.Errorf("start stream server: %s", errMsg)
+		}
+		defer server.Stop()
+		scheme := "ws"
+		if streamTLSCert != "" && streamTLSKey != "" {
+			scheme = "wss"
+		}
+		fmt.Fprintf(w, "Streaming server started on %s://%s:%v/ws\n", scheme, info["host"], info["port"])
 
 		diss := dissector.NewProtocolDissector(true)
+		engine, err := newLiveEngine(nil, "", 2.0)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithCancel(cmd.Context())
+		defer cancel()
 
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
+
+		var liveErrCh chan error
 		switch {
 		case streamPcap != "":
-			data, err := os.ReadFile(streamPcap)
-			if err != nil {
-				return fmt.Errorf("read PCAP: %w", err)
-			}
 			cap := capture.NewPacketCapture()
-			packets, err := cap.LoadPcapBytes(data)
+			packets, err := cap.LoadPcap(streamPcap)
 			if err != nil {
-				return fmt.Errorf("parse PCAP: %w", err)
+				return fmt.Errorf("read/parse PCAP: %w", err)
 			}
 			fmt.Fprintf(w, "Broadcasting %d packets from %s to connected clients.\n", len(packets), streamPcap)
-			feedPackets(server, diss, packets)
+			feedPacketsWithEngine(server, diss, engine, packets)
 			fmt.Fprintf(w, "Done broadcasting. Server still listening; Ctrl-C to stop.\n")
 		case streamIface != "":
 			fmt.Fprintf(w, "Live-streaming from %s. Ctrl-C to stop.\n", streamIface)
+			liveErrCh = make(chan error, 1)
 			cap := capture.NewPacketCapture()
 			go func() {
-				_ = cap.StartLiveCapture(streamIface, func(p *capture.ParsedPacket) {
-					broadcastPacket(server, diss, p)
+				liveErrCh <- cap.StartLiveCaptureCtx(ctx, streamIface, func(p *capture.ParsedPacket) bool {
+					broadcastPacketWithEngine(server, diss, engine, p)
+					return true
 				})
 			}()
 		default:
 			fmt.Fprintln(w, "No source (--pcap/--iface). Server idle; Ctrl-C to stop.")
 		}
 
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
+		if liveErrCh != nil {
+			select {
+			case <-sigCh:
+				cancel()
+				<-liveErrCh
+			case err := <-liveErrCh:
+				if err != nil {
+					return err
+				}
+			}
+		} else {
+			<-sigCh
+		}
 
 		fmt.Fprintln(w, "\nShutting down...")
-		server.Stop()
 		return nil
 	},
 }
 
 // feedPackets dissects and broadcasts a batch of packets, then a summary event.
 func feedPackets(server *stream.StreamServer, diss *dissector.ProtocolDissector, packets []*capture.ParsedPacket) {
+	feedPacketsWithEngine(server, diss, nil, packets)
+}
+
+func feedPacketsWithEngine(server *stream.StreamServer, diss *dissector.ProtocolDissector, engine *liveEngine, packets []*capture.ParsedPacket) {
 	protoCounts := map[string]int{}
+	alertCount := 0
 	for _, p := range packets {
-		d := broadcastPacket(server, diss, p)
+		d, nAlerts := broadcastPacketWithEngine(server, diss, engine, p)
 		protoCounts[string(d.Protocol)]++
+		alertCount += nAlerts
 	}
-	data := map[string]interface{}{"packet_count": len(packets)}
+	if engine != nil {
+		for _, ev := range engine.flushDetect() {
+			alertCount++
+			server.Broadcast(&stream.WSMessage{
+				Event: "alert",
+				Data: map[string]interface{}{
+					"category": ev.Category,
+					"severity": ev.Severity,
+					"name":     ev.Name,
+					"message":  ev.Message,
+					"src_ip":   ev.Src,
+					"dst_ip":   ev.Dst,
+				},
+				Timestamp: float64(ev.Time.Unix()),
+			})
+		}
+	}
+	data := map[string]interface{}{"packet_count": len(packets), "alert_count": alertCount}
 	for k, v := range protoCounts {
 		data["proto_"+k] = v
 	}
@@ -86,6 +153,11 @@ func feedPackets(server *stream.StreamServer, diss *dissector.ProtocolDissector,
 }
 
 func broadcastPacket(server *stream.StreamServer, diss *dissector.ProtocolDissector, p *capture.ParsedPacket) *dissector.DissectionResult {
+	d, _ := broadcastPacketWithEngine(server, diss, nil, p)
+	return d
+}
+
+func broadcastPacketWithEngine(server *stream.StreamServer, diss *dissector.ProtocolDissector, engine *liveEngine, p *capture.ParsedPacket) (*dissector.DissectionResult, int) {
 	d := diss.Dissect(p)
 	data := map[string]interface{}{"protocol": string(d.Protocol), "cleartext": d.IsCleartext()}
 	if p.IP != nil {
@@ -97,7 +169,26 @@ func broadcastPacket(server *stream.StreamServer, diss *dissector.ProtocolDissec
 		data["dst_port"] = dp
 	}
 	server.Broadcast(&stream.WSMessage{Event: "packet", Data: data, Timestamp: p.Timestamp})
-	return d
+	alertCount := 0
+	if engine != nil {
+		_, events := engine.detect(p)
+		for _, ev := range events {
+			alertCount++
+			server.Broadcast(&stream.WSMessage{
+				Event: "alert",
+				Data: map[string]interface{}{
+					"category": ev.Category,
+					"severity": ev.Severity,
+					"name":     ev.Name,
+					"message":  ev.Message,
+					"src_ip":   ev.Src,
+					"dst_ip":   ev.Dst,
+				},
+				Timestamp: p.Timestamp,
+			})
+		}
+	}
+	return d, alertCount
 }
 
 func init() {
@@ -105,5 +196,8 @@ func init() {
 	streamCmd.Flags().IntVar(&streamPort, "port", 8765, "WebSocket bind port")
 	streamCmd.Flags().StringVar(&streamPcap, "pcap", "", "Replay a PCAP file as analysis events")
 	streamCmd.Flags().StringVar(&streamIface, "iface", "", "Live-capture an interface and stream events (Linux)")
+	streamCmd.Flags().StringVar(&streamToken, "token", "", "Bearer token required on /ws connections (or LAMPREY_STREAM_TOKEN env var)")
+	streamCmd.Flags().StringVar(&streamTLSCert, "tls-cert", "", "TLS certificate PEM file (enables wss://)")
+	streamCmd.Flags().StringVar(&streamTLSKey, "tls-key", "", "TLS private key PEM file (enables wss://)")
 	rootCmd.AddCommand(streamCmd)
 }

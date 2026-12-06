@@ -46,11 +46,16 @@ func OpenMMDB(raw []byte) (*MMDB, error) {
 	db.nodeCount = toU32(meta["node_count"])
 	db.recordSize = toU32(meta["record_size"])
 	db.ipVersion = toU32(meta["ip_version"])
-	if db.recordSize == 0 || db.nodeCount == 0 {
+	if db.nodeCount == 0 || (db.recordSize != 24 && db.recordSize != 28 && db.recordSize != 32) {
 		return nil, errors.New("geoip: invalid metadata")
 	}
-	db.treeSize = db.nodeCount * (db.recordSize * 2 / 8)
-	db.dataStart = db.treeSize + 16 // 16-byte zero separator follows the tree
+	treeSize := uint64(db.nodeCount) * uint64(db.recordSize*2/8)
+	dataStart := treeSize + 16 // 16-byte zero separator follows the tree
+	if dataStart > uint64(len(raw)) || dataStart > 0xFFFFFFFF {
+		return nil, errors.New("geoip: tree size exceeds database length")
+	}
+	db.treeSize = uint32(treeSize)
+	db.dataStart = uint32(dataStart)
 	return db, nil
 }
 
@@ -60,9 +65,9 @@ func (db *MMDB) Lookup(ipStr string) (Location, bool) {
 	if ip == nil {
 		return Location{}, false
 	}
-	// For an IPv4 lookup in a 6-capable tree, MaxMind maps v4 into the tree; we
-	// handle the common IPv4-in-IPv4 and IPv4-in-IPv6 cases by using the 4-byte
-	// form when the db is v4, else the 16-byte form.
+	// Per the MaxMind DB spec, IPv4 addresses in an ip_version == 6 tree are
+	// stored in the ::/96 subnet (12 zero bytes followed by the 4 IPv4 bytes),
+	// NOT as IPv4-mapped IPv6 (::ffff:a.b.c.d) which net.IP.To16() returns.
 	var addr []byte
 	if db.ipVersion == 4 {
 		v4 := ip.To4()
@@ -70,6 +75,10 @@ func (db *MMDB) Lookup(ipStr string) (Location, bool) {
 			return Location{}, false
 		}
 		addr = v4
+	} else if v4 := ip.To4(); v4 != nil {
+		var mapped [16]byte
+		copy(mapped[12:], v4)
+		addr = mapped[:]
 	} else {
 		addr = ip.To16()
 		if addr == nil {
@@ -81,8 +90,12 @@ func (db *MMDB) Lookup(ipStr string) (Location, bool) {
 	if !ok {
 		return Location{}, false
 	}
+	absOff := uint64(db.dataStart) + uint64(offset)
+	if absOff >= uint64(len(db.data)) {
+		return Location{}, false
+	}
 	dec := &decoder{data: db.data, base: db.dataStart}
-	val, err := dec.decodeAt(db.dataStart + offset)
+	val, err := dec.decodeAt(uint32(absOff))
 	if err != nil {
 		return Location{}, false
 	}
@@ -110,23 +123,27 @@ func (db *MMDB) find(addr []byte) (uint32, bool) {
 	}
 	if node > db.nodeCount {
 		// Pointer into the data section: value = node - nodeCount - 16.
+		if node-db.nodeCount < 16 {
+			return 0, false // invalid pointer into 16-byte zero separator
+		}
 		return node - db.nodeCount - 16, true
 	}
 	return 0, false
 }
 
 func (db *MMDB) readNode(node uint32, index int) uint32 {
-	recBytes := db.recordSize * 2 / 8
-	base := node * recBytes
+	recBytes := uint64(db.recordSize * 2 / 8)
+	base := uint64(node) * recBytes
+	dataLen := uint64(len(db.data))
 	switch db.recordSize {
 	case 24:
-		off := base + uint32(index)*3
-		if off+3 > uint32(len(db.data)) {
+		off := base + uint64(index)*3
+		if off+3 > dataLen {
 			return db.nodeCount
 		}
 		return uint32(db.data[off])<<16 | uint32(db.data[off+1])<<8 | uint32(db.data[off+2])
 	case 28:
-		if base+7 > uint32(len(db.data)) {
+		if base+7 > dataLen {
 			return db.nodeCount
 		}
 		if index == 0 {
@@ -136,8 +153,8 @@ func (db *MMDB) readNode(node uint32, index int) uint32 {
 		middle := uint32(db.data[base+3]&0x0f) << 24
 		return middle | uint32(db.data[base+4])<<16 | uint32(db.data[base+5])<<8 | uint32(db.data[base+6])
 	case 32:
-		off := base + uint32(index)*4
-		if off+4 > uint32(len(db.data)) {
+		off := base + uint64(index)*4
+		if off+4 > dataLen {
 			return db.nodeCount
 		}
 		return binary.BigEndian.Uint32(db.data[off : off+4])

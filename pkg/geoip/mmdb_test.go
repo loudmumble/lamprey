@@ -89,3 +89,56 @@ func TestExtractLocation(t *testing.T) {
 		t.Errorf("extract wrong: %+v", loc)
 	}
 }
+
+// buildIPv6MMDBWithV4Subnet builds an ip_version=6 MMDB where the ::/96 prefix
+// (96 zero bits) points to a data record for JP/AS2497, while ::ffff:0:0/96
+// (where bit 80 is 1) points to node_count (not found). This verifies MaxMind's
+// ::/96 IPv4 mapping in v6 trees.
+func buildIPv6MMDBWithV4Subnet() []byte {
+	const nodeCount = 96
+	tree := make([]byte, nodeCount*6) // 24-bit records -> 6 bytes/node
+	putRec := func(node, idx int, val uint32) {
+		off := node*6 + idx*3
+		tree[off] = byte(val >> 16)
+		tree[off+1] = byte(val >> 8)
+		tree[off+2] = byte(val)
+	}
+	for i := 0; i < nodeCount-1; i++ {
+		putRec(i, 0, uint32(i+1))       // bit 0 descends toward ::/96
+		putRec(i, 1, uint32(nodeCount)) // bit 1 -> no data
+	}
+	// Node 95 (96th bit, index 95): bit 0 -> data offset 0 (nodeCount + 16)
+	putRec(nodeCount-1, 0, uint32(nodeCount+16))
+	putRec(nodeCount-1, 1, uint32(nodeCount))
+
+	sep := make([]byte, 16)
+	data := encMap(
+		encStr("country"), encMap(encStr("iso_code"), encStr("JP")),
+		encStr("autonomous_system_number"), encUint(2497),
+	)
+	meta := encMap(
+		encStr("node_count"), encUint(nodeCount),
+		encStr("record_size"), encUint(24),
+		encStr("ip_version"), encUint(6),
+	)
+	out := append([]byte{}, tree...)
+	out = append(out, sep...)
+	out = append(out, data...)
+	out = append(out, metadataMarker...)
+	out = append(out, meta...)
+	return out
+}
+
+func TestMMDBIPv4InIPv6TreeUsesZero96Prefix(t *testing.T) {
+	db, err := OpenMMDB(buildIPv6MMDBWithV4Subnet())
+	if err != nil {
+		t.Fatalf("open ipv6 mmdb: %v", err)
+	}
+	loc, ok := db.Lookup("203.0.113.5")
+	if !ok {
+		t.Fatal("expected IPv4 lookup in ip_version=6 MMDB to resolve via ::/96")
+	}
+	if loc.Country != "JP" || loc.ASN != "AS2497" {
+		t.Errorf("unexpected location: %+v", loc)
+	}
+}

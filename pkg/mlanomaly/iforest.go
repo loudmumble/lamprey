@@ -35,17 +35,38 @@ type node struct {
 type Forest struct {
 	trees      []*node
 	sampleSize int
+	nFeatures  int
 	norm       float64 // c(sampleSize)
 }
 
 // Train builds a forest of numTrees from data (rows = samples, cols = features)
 // using subsamples of sampleSize. seed makes training deterministic.
 func Train(data [][]float64, numTrees, sampleSize int, seed int64) *Forest {
-	if len(data) == 0 {
+	if len(data) == 0 || len(data[0]) == 0 {
 		return &Forest{}
 	}
-	if sampleSize <= 0 || sampleSize > len(data) {
-		sampleSize = len(data)
+	nFeat := len(data[0])
+	clean := make([][]float64, 0, len(data))
+	for _, row := range data {
+		if len(row) < nFeat {
+			continue
+		}
+		valid := true
+		for j := 0; j < nFeat; j++ {
+			if math.IsNaN(row[j]) || math.IsInf(row[j], 0) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			clean = append(clean, row[:nFeat])
+		}
+	}
+	if len(clean) == 0 {
+		return &Forest{}
+	}
+	if sampleSize <= 0 || sampleSize > len(clean) {
+		sampleSize = len(clean)
 	}
 	if numTrees <= 0 {
 		numTrees = 100
@@ -53,19 +74,35 @@ func Train(data [][]float64, numTrees, sampleSize int, seed int64) *Forest {
 	rng := rand.New(rand.NewSource(seed))
 	maxDepth := int(math.Ceil(math.Log2(float64(maxInt(sampleSize, 2)))))
 
-	f := &Forest{sampleSize: sampleSize, norm: c(sampleSize)}
+	f := &Forest{sampleSize: sampleSize, nFeatures: nFeat, norm: c(sampleSize)}
 	for i := 0; i < numTrees; i++ {
-		sample := subsample(data, sampleSize, rng)
+		sample := subsample(clean, sampleSize, rng)
 		f.trees = append(f.trees, buildTree(sample, 0, maxDepth, rng))
 	}
 	return f
 }
 
 func subsample(data [][]float64, k int, rng *rand.Rand) [][]float64 {
-	idx := rng.Perm(len(data))[:k]
+	// Partial reservoir / Floyd sampling avoids allocating an O(N) permutation slice.
+	n := len(data)
 	out := make([][]float64, k)
-	for i, j := range idx {
-		out[i] = data[j]
+	if k >= n {
+		copy(out, data)
+		return out
+	}
+	chosen := make(map[int]int, k)
+	for i := 0; i < k; i++ {
+		j := i + rng.Intn(n-i)
+		vi, okI := chosen[i]
+		if !okI {
+			vi = i
+		}
+		vj, okJ := chosen[j]
+		if !okJ {
+			vj = j
+		}
+		chosen[j] = vi
+		out[i] = data[vj]
 	}
 	return out
 }
@@ -117,8 +154,13 @@ func pathLength(x []float64, n *node, depth int) float64 {
 // Score returns the anomaly score in [0,1] for a feature vector. Values near 1.0
 // indicate anomalies; values well below 0.5 indicate normal points.
 func (f *Forest) Score(x []float64) float64 {
-	if len(f.trees) == 0 || f.norm == 0 {
+	if len(f.trees) == 0 || f.norm == 0 || len(x) < f.nFeatures {
 		return 0
+	}
+	for j := 0; j < f.nFeatures; j++ {
+		if math.IsNaN(x[j]) || math.IsInf(x[j], 0) {
+			return 0
+		}
 	}
 	var total float64
 	for _, t := range f.trees {

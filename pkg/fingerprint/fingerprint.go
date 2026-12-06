@@ -57,7 +57,11 @@ func classify(initTTL, win, mss, wscale int) (string, float64) {
 		case win == 65535 && (wscale == 6 || wscale == 5):
 			return "macOS/iOS", 0.7
 		case win == 64240 || win == 29200 || win == 5840 || win == 14600:
-			return "Linux", 0.75
+			conf := 0.75
+			if mss == 1460 {
+				conf = 0.8
+			}
+			return "Linux", conf
 		case win == 65535:
 			return "BSD/macOS", 0.6
 		default:

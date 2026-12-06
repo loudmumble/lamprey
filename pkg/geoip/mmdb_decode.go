@@ -5,23 +5,37 @@ import (
 	"fmt"
 )
 
+const maxDecodeDepth = 64
+
 // decoder reads the MaxMind DB data-section encoding. base is the offset that
 // pointers are resolved relative to (metadata section start, or data section
 // start, depending on what is being decoded).
 type decoder struct {
-	data   []byte
-	offset uint32
-	base   uint32
+	data    []byte
+	offset  uint32
+	base    uint32
+	depth   int
+	visited map[uint32]bool
 }
 
 // decodeAt decodes the value at an absolute offset.
 func (d *decoder) decodeAt(offset uint32) (interface{}, error) {
+	if uint64(offset) >= uint64(len(d.data)) {
+		return nil, errors.New("geoip: offset past end")
+	}
 	d.offset = offset
 	return d.decode()
 }
 
+func (d *decoder) remaining() uint64 {
+	if uint64(d.offset) >= uint64(len(d.data)) {
+		return 0
+	}
+	return uint64(len(d.data)) - uint64(d.offset)
+}
+
 func (d *decoder) u(n uint32) (uint64, error) {
-	if d.offset+n > uint32(len(d.data)) {
+	if uint64(n) > d.remaining() {
 		return 0, errors.New("geoip: read past end")
 	}
 	var v uint64
@@ -33,15 +47,21 @@ func (d *decoder) u(n uint32) (uint64, error) {
 }
 
 func (d *decoder) decode() (interface{}, error) {
-	if d.offset >= uint32(len(d.data)) {
+	if d.depth >= maxDecodeDepth {
+		return nil, errors.New("geoip: max decode depth exceeded")
+	}
+	if uint64(d.offset) >= uint64(len(d.data)) {
 		return nil, errors.New("geoip: offset past end")
 	}
+	d.depth++
+	defer func() { d.depth-- }()
+
 	ctrl := d.data[d.offset]
 	d.offset++
 	typ := ctrl >> 5
 
 	if typ == 0 { // extended type: real type is next byte + 7
-		if d.offset >= uint32(len(d.data)) {
+		if uint64(d.offset) >= uint64(len(d.data)) {
 			return nil, errors.New("geoip: truncated extended type")
 		}
 		typ = d.data[d.offset] + 7
@@ -77,7 +97,7 @@ func (d *decoder) decode() (interface{}, error) {
 
 	switch typ {
 	case 2: // utf8 string
-		if d.offset+size > uint32(len(d.data)) {
+		if uint64(size) > d.remaining() {
 			return nil, errors.New("geoip: string past end")
 		}
 		s := string(d.data[d.offset : d.offset+size])
@@ -90,7 +110,15 @@ func (d *decoder) decode() (interface{}, error) {
 		}
 		return v, nil
 	case 7: // map
-		m := make(map[string]interface{}, size)
+		// Each map entry consumes at least 2 bytes (key + value); cap pre-allocation.
+		if uint64(size)*2 > d.remaining() {
+			return nil, errors.New("geoip: map size exceeds remaining data")
+		}
+		initCap := int(size)
+		if initCap > 1024 {
+			initCap = 1024
+		}
+		m := make(map[string]interface{}, initCap)
 		for i := uint32(0); i < size; i++ {
 			k, err := d.decode()
 			if err != nil {
@@ -105,7 +133,14 @@ func (d *decoder) decode() (interface{}, error) {
 		}
 		return m, nil
 	case 11: // array
-		arr := make([]interface{}, 0, size)
+		if uint64(size) > d.remaining() {
+			return nil, errors.New("geoip: array size exceeds remaining data")
+		}
+		initCap := int(size)
+		if initCap > 1024 {
+			initCap = 1024
+		}
+		arr := make([]interface{}, 0, initCap)
 		for i := uint32(0); i < size; i++ {
 			v, err := d.decode()
 			if err != nil {
@@ -124,7 +159,7 @@ func (d *decoder) decode() (interface{}, error) {
 		return int(int32(v)), nil
 	default:
 		// double(3), bytes(4), float(15), and anything else: skip the bytes.
-		if d.offset+size > uint32(len(d.data)) {
+		if uint64(size) > d.remaining() {
 			return nil, fmt.Errorf("geoip: type %d past end", typ)
 		}
 		d.offset += size
@@ -134,36 +169,50 @@ func (d *decoder) decode() (interface{}, error) {
 
 func (d *decoder) decodePointer(ctrl byte) (interface{}, error) {
 	psize := (ctrl >> 3) & 0x3
-	var ptr uint32
+	var ptr uint64
 	switch psize {
 	case 0:
 		n, err := d.u(1)
 		if err != nil {
 			return nil, err
 		}
-		ptr = uint32(ctrl&0x7)<<8 | uint32(n)
+		ptr = uint64(ctrl&0x7)<<8 | n
 	case 1:
 		n, err := d.u(2)
 		if err != nil {
 			return nil, err
 		}
-		ptr = uint32(ctrl&0x7)<<16 | uint32(n) + 2048
+		ptr = (uint64(ctrl&0x7)<<16 | n) + 2048
 	case 2:
 		n, err := d.u(3)
 		if err != nil {
 			return nil, err
 		}
-		ptr = uint32(ctrl&0x7)<<24 | uint32(n) + 526336
+		ptr = (uint64(ctrl&0x7)<<24 | n) + 526336
 	case 3:
 		n, err := d.u(4)
 		if err != nil {
 			return nil, err
 		}
-		ptr = uint32(n)
+		ptr = n
 	}
+	target := uint64(d.base) + ptr
+	if target >= uint64(len(d.data)) || target > 0xFFFFFFFF {
+		return nil, errors.New("geoip: pointer past end")
+	}
+	t32 := uint32(target)
+	if d.visited == nil {
+		d.visited = make(map[uint32]bool)
+	}
+	if d.visited[t32] {
+		return nil, errors.New("geoip: pointer cycle detected")
+	}
+	d.visited[t32] = true
+	defer delete(d.visited, t32)
+
 	// Resolve relative to the section base, then restore the post-pointer offset.
 	saved := d.offset
-	val, err := d.decodeAt(d.base + ptr)
+	val, err := d.decodeAt(t32)
 	d.offset = saved
 	return val, err
 }

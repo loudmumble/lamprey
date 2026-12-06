@@ -30,9 +30,9 @@ type rng struct {
 
 // DB holds geolocation ranges sorted by start address, or wraps a MaxMind DB.
 type DB struct {
-	ranges []rng
-	sorted bool
-	mmdb   *MMDB
+	ranges       []rng
+	prefixMaxEnd [][16]byte
+	mmdb         *MMDB
 }
 
 // New creates an empty DB.
@@ -121,8 +121,52 @@ func (db *DB) LoadCSV(data []byte) (int, error) {
 		db.ranges = append(db.ranges, rng{start: s, end: e, loc: loc})
 		n++
 	}
-	db.sorted = false
+	db.rebuildIndex()
 	return n, nil
+}
+
+func (db *DB) rebuildIndex() {
+	sort.Slice(db.ranges, func(i, j int) bool {
+		if c := bytes.Compare(db.ranges[i].start[:], db.ranges[j].start[:]); c != 0 {
+			return c < 0
+		}
+		// Wider range first so narrower (more specific) nested CIDRs appear later.
+		return bytes.Compare(db.ranges[i].end[:], db.ranges[j].end[:]) > 0
+	})
+	db.prefixMaxEnd = make([][16]byte, len(db.ranges))
+	var maxEnd [16]byte
+	for i, r := range db.ranges {
+		if i == 0 || bytes.Compare(r.end[:], maxEnd[:]) > 0 {
+			maxEnd = r.end
+		}
+		db.prefixMaxEnd[i] = maxEnd
+	}
+}
+
+func rangeWidthLess(a, b rng) bool {
+	// Compare (a.end - a.start) < (b.end - b.start) on 16-byte big-endian unsigned ints.
+	var da, db16 [16]byte
+	var borrowA, borrowB int
+	for i := 15; i >= 0; i-- {
+		va := int(a.end[i]) - int(a.start[i]) - borrowA
+		if va < 0 {
+			va += 256
+			borrowA = 1
+		} else {
+			borrowA = 0
+		}
+		da[i] = byte(va)
+
+		vb := int(b.end[i]) - int(b.start[i]) - borrowB
+		if vb < 0 {
+			vb += 256
+			borrowB = 1
+		} else {
+			borrowB = 0
+		}
+		db16[i] = byte(vb)
+	}
+	return bytes.Compare(da[:], db16[:]) < 0
 }
 
 func cidrBounds(ipnet *net.IPNet) ([16]byte, [16]byte) {
@@ -153,21 +197,28 @@ func (db *DB) Lookup(ipStr string) (Location, bool) {
 	if !ok {
 		return Location{}, false
 	}
-	if !db.sorted {
-		sort.Slice(db.ranges, func(i, j int) bool {
-			return bytes.Compare(db.ranges[i].start[:], db.ranges[j].start[:]) < 0
-		})
-		db.sorted = true
-	}
-	// Find the last range whose start <= key (predecessor), then check its end.
+	// Find the last range whose start <= key, then scan backwards while
+	// prefixMaxEnd[j] >= key so overlapping/nested CIDRs are matched (picking
+	// the narrowest / most-specific range).
 	i := sort.Search(len(db.ranges), func(i int) bool {
 		return bytes.Compare(db.ranges[i].start[:], key[:]) > 0
 	})
-	if i > 0 {
-		r := db.ranges[i-1]
-		if bytes.Compare(key[:], r.start[:]) >= 0 && bytes.Compare(key[:], r.end[:]) <= 0 {
-			return r.loc, true
+	var best rng
+	found := false
+	for j := i - 1; j >= 0; j-- {
+		if j < len(db.prefixMaxEnd) && bytes.Compare(db.prefixMaxEnd[j][:], key[:]) < 0 {
+			break
 		}
+		r := db.ranges[j]
+		if bytes.Compare(key[:], r.start[:]) >= 0 && bytes.Compare(key[:], r.end[:]) <= 0 {
+			if !found || rangeWidthLess(r, best) {
+				best = r
+				found = true
+			}
+		}
+	}
+	if found {
+		return best.loc, true
 	}
 	return Location{}, false
 }

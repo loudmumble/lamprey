@@ -9,6 +9,7 @@ import (
 
 	"github.com/loudmumble/lamprey/pkg/capture"
 	"github.com/loudmumble/lamprey/pkg/pipeline"
+	"github.com/loudmumble/lamprey/pkg/quic"
 )
 
 // AppProtocol represents a detected application-layer protocol.
@@ -36,6 +37,7 @@ const (
 	ProtoMQTT     AppProtocol = "mqtt"
 	ProtoSIP      AppProtocol = "sip"
 	ProtoHTTP2    AppProtocol = "http2"
+	ProtoQUIC     AppProtocol = "quic"
 	ProtoUnknown  AppProtocol = "unknown"
 )
 
@@ -269,11 +271,24 @@ func (pd *ProtocolDissector) checkSignature(payload []byte) *DissectionResult {
 		if idx := strings.Index(banner, "\r\n"); idx >= 0 {
 			banner = banner[:idx]
 		}
+		if len(banner) > 256 {
+			banner = banner[:256]
+		}
 		return &DissectionResult{
 			Protocol:   ProtoSSH,
 			Confidence: 0.99,
 			Method:     "signature",
 			Metadata:   map[string]interface{}{"ssh_banner": banner},
+		}
+	}
+
+	// Check SMTP-specific greetings/commands before generic 220 FTP banners so
+	// "220 mail.example.com ESMTP" is not misclassified as FTP.
+	if strings.HasPrefix(payloadStr, "220") && strings.Contains(strings.ToUpper(payloadStr), "SMTP") {
+		return &DissectionResult{
+			Protocol:   ProtoSMTP,
+			Confidence: 0.90,
+			Method:     "signature",
 		}
 	}
 
@@ -298,6 +313,21 @@ func (pd *ProtocolDissector) checkSignature(payload []byte) *DissectionResult {
 			Protocol:   ProtoRedis,
 			Confidence: 0.90,
 			Method:     "signature",
+		}
+	}
+
+	if len(payload) >= 7 {
+		if qh, ok := quic.ParseLongHeader(payload); ok {
+			return &DissectionResult{
+				Protocol:   ProtoQUIC,
+				Confidence: 0.95,
+				Method:     "signature",
+				Metadata: map[string]interface{}{
+					"quic_version": qh.VersionName(),
+					"quic_type":    qh.PacketType,
+					"quic_dcid":    qh.DCID,
+				},
+			}
 		}
 	}
 

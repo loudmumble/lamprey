@@ -297,8 +297,11 @@ lamprey sniff [OPTIONS] [INTERFACE]
 | `--alert-file string` | – | Append live findings as alerts to a file |
 | `--alert-format string` | `jsonl` | Alert format: `jsonl`, `cef`, `leef`, `syslog` |
 | `--alert-webhook string` | – | POST live findings as JSON to this webhook URL |
+| `--alert-dedup duration` | `60s` | Suppress duplicate live alerts within this window (`0` = disable) |
+| `--rotate-size string` | – | Rotate `--write` PCAP file at this size (e.g. `100MB`, `1GB`) |
+| `--rotate-files int` | `5` | Max rotated PCAP files to retain when `--rotate-size` is set |
 
-`sniff` runs the **full live pipeline** — dissection, credential detection, IDS signatures, DNS tunneling/DGA, and statistical/ARP/ICMP anomalies — emitting findings to the alert sinks as they happen.
+`sniff` runs the **full live pipeline** — dissection, windowed TCP stream reassembly (catching split-segment credentials, decoded HTTP bodies, and TLS certificate warnings), IDS signatures, DNS tunneling/DGA, and statistical/ARP/ICMP/C2-beacon anomalies — emitting findings asynchronously to the alert sinks with deduplication and retry.
 
 ```bash
 lamprey sniff --list
@@ -416,6 +419,9 @@ lamprey stream [OPTIONS]
 | `--port int` | `8765` | Bind port |
 | `--pcap string` | – | Replay a PCAP file as analysis events |
 | `--iface string` | – | Live-capture an interface and stream events (Linux) |
+| `--token string` | – | Bearer token required on `/ws` connections (or `LAMPREY_STREAM_TOKEN` env var) |
+| `--tls-cert string` | – | TLS certificate PEM file (enables `wss://`) |
+| `--tls-key string` | – | TLS private key PEM file (enables `wss://`) |
 
 **Examples:**
 
@@ -431,6 +437,20 @@ sudo lamprey stream --iface eth0 --host 0.0.0.0 --port 9000
 ```
 
 Stop with `Ctrl+C` or `SIGTERM`.
+
+---
+
+### `lamprey history`
+
+Inspect and diff saved analysis sessions persisted via `analyze --save`.
+
+```bash
+lamprey history list sessions.jsonl              # list all saved sessions
+lamprey history diff sessions.jsonl              # diff the last two sessions
+lamprey history diff sessions.jsonl 0 2          # diff session 0 vs session 2
+```
+
+Reports newly appeared/removed hosts, new open ports, new TLS JA3/JA4 fingerprints, and packet/finding deltas against a baseline.
 
 ---
 
@@ -613,9 +633,30 @@ The server reads JSON-RPC 2.0 requests from stdin and writes responses to stdout
 |-----------|------|----------|-------------|
 | `pcap_file` | string | yes | Path to PCAP file |
 
+### MCP Resources & Prompts
+
+In addition to the 8 tools above, `lamprey serve` advertises and implements:
+- **Resources** (`resources/list`, `resources/read`):
+  - `lamprey://rules/default` — built-in IDS signature rules (JSON)
+  - `lamprey://config/defaults` — default `LampreyConfig` settings (JSON)
+- **Prompts** (`prompts/list`, `prompts/get`):
+  - `triage_pcap` — full incident-response PCAP triage workflow
+  - `hunt_c2_beacons` — C2 beacon, DNS tunneling/DGA/DoH, and TLS JA3/JA4 hunting workflow
+  - `audit_credentials` — cleartext credential & HTTP body secret audit workflow
+
+### Environment Variables
+
+| Variable | Used by | Description |
+|----------|---------|-------------|
+| `LAMPREY_ALLOWED_DIR` | `serve` (MCP) | Optional root directory confining MCP PCAP and rules file reads |
+| `LAMPREY_STREAM_TOKEN` | `stream` | Bearer token required on `/ws` WebSocket upgrades (alternative to `--token`) |
+| `LAMPREY_DATA_DIR` | root / `dw` / `marshald` | Default data directory for SVIDs and registry keys (default `~/.lamprey`) |
+| `DARKWARDEN_JOIN_TOKEN` | root (`--dw-url`) | Single-use join token for Darkwarden mTLS enrollment (preferred over `--dw-token`) |
+| `LAMPREY_PUBLIC_URL` | root (`--marshald-url`) | Public endpoint URL advertised when registering with Marshald |
+
 ### Smithery configuration
 
-`smithery.yaml` defines the stdio start command. The optional `outputDir` config value is passed as `LAMPREY_OUTPUT_DIR`.
+`smithery.yaml` defines the stdio start command. The optional `allowedDir` config value is passed as `LAMPREY_ALLOWED_DIR`.
 
 ```yaml
 startCommand:
@@ -623,11 +664,11 @@ startCommand:
   configSchema:
     type: object
     properties:
-      outputDir:
+      allowedDir:
         type: string
-        description: "Directory for analysis reports and output"
+        description: "Optional root directory confining MCP PCAP and rules file access"
   exampleConfig:
-    outputDir: "./lamprey-data"
+    allowedDir: "./lamprey-data"
 ```
 
 ---
@@ -674,7 +715,7 @@ go test ./pkg/detector/ -v
 
 | Component | Library / Tool |
 |-----------|---------------|
-| Language | Go 1.24 |
+| Language | Go 1.26 |
 | CLI | Cobra (spf13/cobra) |
 | Configuration | Go structs with yaml/json tags |
 | PCAP parsing | Pure Go (`encoding/binary`) |

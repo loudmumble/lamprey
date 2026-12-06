@@ -19,19 +19,21 @@ var detectCmd = &cobra.Command{
 		w := cmd.OutOrStdout()
 		pcapPath := args[0]
 
-		data, err := os.ReadFile(pcapPath)
+		f, err := os.Open(pcapPath)
 		if err != nil {
 			return fmt.Errorf("read PCAP: %w", err)
 		}
+		defer f.Close()
 
 		cap := capture.NewPacketCapture()
-		packets, err := cap.LoadPcapBytes(data)
-		if err != nil {
+		det := detector.NewCredentialDetector(detectRedact)
+		var findings []*detector.CredentialFinding
+		if err := cap.StreamPackets(f, func(p *capture.ParsedPacket) error {
+			findings = append(findings, det.ScanPacket(p)...)
+			return nil
+		}); err != nil {
 			return fmt.Errorf("parse PCAP: %w", err)
 		}
-
-		det := detector.NewCredentialDetector(detectRedact)
-		findings := det.ScanMany(packets)
 
 		if len(findings) == 0 {
 			fmt.Fprintln(w, "No credentials detected.")

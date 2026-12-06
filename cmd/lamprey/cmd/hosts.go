@@ -19,19 +19,20 @@ var hostsCmd = &cobra.Command{
 		w := cmd.OutOrStdout()
 		pcapPath := args[0]
 
-		data, err := os.ReadFile(pcapPath)
+		f, err := os.Open(pcapPath)
 		if err != nil {
 			return fmt.Errorf("read PCAP: %w", err)
 		}
+		defer f.Close()
 
 		cap := capture.NewPacketCapture()
-		packets, err := cap.LoadPcapBytes(data)
-		if err != nil {
+		ti := target.NewTargetIdentifier()
+		if err := cap.StreamPackets(f, func(p *capture.ParsedPacket) error {
+			ti.Process(p)
+			return nil
+		}); err != nil {
 			return fmt.Errorf("parse PCAP: %w", err)
 		}
-
-		ti := target.NewTargetIdentifier()
-		ti.ProcessMany(packets)
 		allHosts := ti.GetAllHosts()
 
 		if len(allHosts) == 0 {
@@ -41,11 +42,15 @@ var hostsCmd = &cobra.Command{
 
 		fmt.Fprintf(w, "Discovered %d host(s):\n", len(allHosts))
 		for _, h := range allHosts {
-			ports := make([]string, 0)
+			portNums := make([]int, 0, len(h.Services))
 			for p := range h.Services {
-				ports = append(ports, fmt.Sprintf("%d", p))
+				portNums = append(portNums, p)
 			}
-			sort.Strings(ports)
+			sort.Ints(portNums)
+			ports := make([]string, len(portNums))
+			for i, p := range portNums {
+				ports[i] = fmt.Sprintf("%d", p)
+			}
 			osStr := strings.Join(h.OSHints, ", ")
 			if osStr == "" {
 				osStr = "?"

@@ -24,9 +24,14 @@ var (
 	sniffDuration     time.Duration
 	sniffQuiet        bool
 	sniffRules        string
+	sniffSuricata     string
+	sniffIOC          string
 	sniffAlertFile    string
 	sniffAlertFormat  string
 	sniffAlertWebhook string
+	sniffAlertDedup   time.Duration
+	sniffRotateSize   string
+	sniffRotateFiles  int
 )
 
 var sniffCmd = &cobra.Command{
@@ -38,6 +43,7 @@ var sniffCmd = &cobra.Command{
 		"elevated privileges (CAP_NET_RAW).",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		w := cmd.OutOrStdout()
+		ew := cmd.ErrOrStderr()
 
 		if sniffList {
 			return listInterfaces(cmd)
@@ -52,14 +58,23 @@ var sniffCmd = &cobra.Command{
 			return err
 		}
 
-		var pcapWriter *capture.PcapWriter
+		if sniffRotateSize != "" && sniffWrite == "" {
+			return fmt.Errorf("--rotate-size requires --write")
+		}
+		var pcapWriter interface {
+			WritePacket(float64, []byte) error
+		}
 		if sniffWrite != "" {
-			f, err := os.Create(sniffWrite)
+			rotBytes, err := capture.ParseByteSize(sniffRotateSize)
+			if err != nil {
+				return fmt.Errorf("invalid --rotate-size: %w", err)
+			}
+			rw, err := capture.NewRotatingPcapWriter(sniffWrite, rotBytes, sniffRotateFiles)
 			if err != nil {
 				return fmt.Errorf("create pcap: %w", err)
 			}
-			defer f.Close()
-			pcapWriter = capture.NewPcapWriter(f)
+			defer rw.Close()
+			pcapWriter = rw
 		}
 
 		ctx, cancel := context.WithCancel(cmd.Context())
@@ -68,20 +83,29 @@ var sniffCmd = &cobra.Command{
 			ctx, cancel = context.WithTimeout(ctx, sniffDuration)
 			defer cancel()
 		}
-		// Stop cleanly on Ctrl-C.
+		// Stop cleanly on Ctrl-C without leaking the signal goroutine.
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
 		go func() {
-			<-sigCh
-			cancel()
+			select {
+			case <-sigCh:
+				cancel()
+			case <-ctx.Done():
+			}
 		}()
 
-		sinks, cleanup, err := buildAlertSinks(sniffAlertFile, sniffAlertFormat, sniffAlertWebhook)
+		sinks, cleanup, err := buildAlertSinksWithDedup(sniffAlertFile, sniffAlertFormat, sniffAlertWebhook, sniffAlertDedup)
 		if err != nil {
 			return err
 		}
 		defer cleanup()
-		engine, err := newLiveEngine(sinks, sniffRules, 2.0)
+		engine, err := newLiveEngineWithOpts(sinks, liveEngineOptions{
+			RulesFile:    sniffRules,
+			SuricataFile: sniffSuricata,
+			IOCFile:      sniffIOC,
+			Threshold:    2.0,
+		})
 		if err != nil {
 			return err
 		}
@@ -95,23 +119,26 @@ var sniffCmd = &cobra.Command{
 
 		var mu sync.Mutex
 		matched, alerts := 0, 0
-		fmt.Fprintf(w, "Sniffing on %s (filter=%q, %s). Ctrl-C to stop.\n", iface, sniffFilter, mode)
+		fmt.Fprintf(ew, "Sniffing on %s (filter=%q, %s). Ctrl-C to stop.\n", iface, sniffFilter, mode)
 
 		cap := capture.NewPacketCapture()
 		err = cap.StartLiveCaptureCtxBPF(ctx, iface, bpfProg, func(p *capture.ParsedPacket) bool {
 			if !flt.Match(p) {
 				return true
 			}
+			if pcapWriter != nil {
+				if werr := pcapWriter.WritePacket(p.Timestamp, p.RawData); werr != nil {
+					fmt.Fprintf(ew, "pcap write error: %v\n", werr)
+				}
+			}
+			proto, events := engine.process(p) // runs full pipeline + emits alerts
+
 			mu.Lock()
 			matched++
+			alerts += len(events)
 			n := matched
 			mu.Unlock()
 
-			if pcapWriter != nil {
-				_ = pcapWriter.WritePacket(p.Timestamp, p.RawData)
-			}
-			proto, events := engine.process(p) // runs full pipeline + emits alerts
-			alerts += len(events)
 			if !sniffQuiet {
 				printLive(w, proto, p, events)
 			}
@@ -120,7 +147,12 @@ var sniffCmd = &cobra.Command{
 			}
 			return true
 		})
-		fmt.Fprintf(w, "\nCaptured %d matching packet(s); %d alert(s).\n", matched, alerts)
+		flushed := engine.flush()
+		mu.Lock()
+		alerts += len(flushed)
+		finalMatched, finalAlerts := matched, alerts
+		mu.Unlock()
+		fmt.Fprintf(ew, "\nCaptured %d matching packet(s); %d alert(s).\n", finalMatched, finalAlerts)
 		return err
 	},
 }
@@ -162,8 +194,13 @@ func init() {
 	sniffCmd.Flags().DurationVar(&sniffDuration, "duration", 0, "Stop after this duration (e.g. 30s)")
 	sniffCmd.Flags().BoolVar(&sniffQuiet, "quiet", false, "Suppress per-packet output")
 	sniffCmd.Flags().StringVar(&sniffRules, "rules", "", "Additional IDS rules file (.yaml/.json/.rules)")
+	sniffCmd.Flags().StringVar(&sniffSuricata, "suricata", "", "Advanced Suricata rules file (headers, multi-content, PCRE, flowbits)")
+	sniffCmd.Flags().StringVar(&sniffIOC, "ioc", "", "Local IOC feed file (IPs/domains/JA3/JA4) to match live")
 	sniffCmd.Flags().StringVar(&sniffAlertFile, "alert-file", "", "Append live findings as alerts to a file")
 	sniffCmd.Flags().StringVar(&sniffAlertFormat, "alert-format", "jsonl", "Alert format: jsonl, cef, leef, syslog")
 	sniffCmd.Flags().StringVar(&sniffAlertWebhook, "alert-webhook", "", "POST live findings as JSON to this webhook URL")
+	sniffCmd.Flags().DurationVar(&sniffAlertDedup, "alert-dedup", 60*time.Second, "Suppress duplicate live alerts within this window (0 = disable)")
+	sniffCmd.Flags().StringVar(&sniffRotateSize, "rotate-size", "", "Rotate --write PCAP file at this size (e.g. 100MB, 1GB)")
+	sniffCmd.Flags().IntVar(&sniffRotateFiles, "rotate-files", 5, "Max rotated PCAP files to retain when --rotate-size is set")
 	rootCmd.AddCommand(sniffCmd)
 }

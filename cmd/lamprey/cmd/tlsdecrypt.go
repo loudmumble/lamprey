@@ -43,14 +43,10 @@ var tlsDecryptCmd = &cobra.Command{
 			return err
 		}
 
-		data, err := os.ReadFile(args[0])
-		if err != nil {
-			return fmt.Errorf("read PCAP: %w", err)
-		}
 		cap := capture.NewPacketCapture()
-		packets, err := cap.LoadPcapBytes(data)
+		packets, err := cap.LoadPcap(args[0])
 		if err != nil {
-			return fmt.Errorf("parse PCAP: %w", err)
+			return fmt.Errorf("read/parse PCAP: %w", err)
 		}
 
 		re := reassembly.New()
@@ -73,7 +69,7 @@ var tlsDecryptCmd = &cobra.Command{
 			HTTP       []map[string]interface{} `json:"http,omitempty"`
 			Creds      []map[string]interface{} `json:"credentials,omitempty"`
 		}
-		var results []connResult
+		results := make([]connResult, 0)
 		decrypted := 0
 
 		for _, cs := range streams {
@@ -113,16 +109,35 @@ var tlsDecryptCmd = &cobra.Command{
 				SNI:        ch.SNI,
 				AppRecords: len(cliPT) + len(srvPT),
 			}
-			for _, chunk := range append(append([][]byte{}, cliPT...), srvPT...) {
+			// Reassemble decrypted plaintext per direction so HTTP messages and
+			// credentials split across TLS records are parsed accurately with
+			// proper direction attribution.
+			cliFull := bytes.Join(cliPT, nil)
+			srvFull := bytes.Join(srvPT, nil)
+			scanDir := func(data []byte, srcIP string, srcPort int, dstIP string, dstPort int) {
+				if len(data) == 0 {
+					return
+				}
 				if tlsdScan {
-					for _, f := range det.ScanPayload(chunk) {
+					for _, f := range det.ScanPayload(data) {
+						f.SrcIP, f.DstIP = srcIP, dstIP
+						f.SrcPort, f.DstPort = srcPort, dstPort
 						r.Creds = append(r.Creds, f.Summary())
 					}
 				}
-				for _, m := range httpx.Parse(chunk) {
-					r.HTTP = append(r.HTTP, m.Summary(cs.SrcIP, cs.DstIP))
+				for _, m := range httpx.Parse(data) {
+					r.HTTP = append(r.HTTP, m.Summary(srcIP, dstIP))
+					if tlsdScan && m.Decoded && len(m.Body) > 0 {
+						for _, f := range det.ScanPayload(m.Body) {
+							f.SrcIP, f.DstIP = srcIP, dstIP
+							f.SrcPort, f.DstPort = srcPort, dstPort
+							r.Creds = append(r.Creds, f.Summary())
+						}
+					}
 				}
 			}
+			scanDir(cliFull, cs.SrcIP, cs.SrcPort, cs.DstIP, cs.DstPort)
+			scanDir(srvFull, cs.DstIP, cs.DstPort, cs.SrcIP, cs.SrcPort)
 			results = append(results, r)
 		}
 
