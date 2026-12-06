@@ -2,87 +2,23 @@ package cmd
 
 import (
 	"fmt"
-	"strings"
-
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/loudmumble/lamprey/pkg/alert"
 	"github.com/loudmumble/lamprey/pkg/capture"
 	"github.com/loudmumble/lamprey/pkg/carve"
 	"github.com/loudmumble/lamprey/pkg/detector"
-	"github.com/loudmumble/lamprey/pkg/dns"
-	"github.com/loudmumble/lamprey/pkg/fingerprint"
 	"github.com/loudmumble/lamprey/pkg/flow"
-	"github.com/loudmumble/lamprey/pkg/geoip"
 	"github.com/loudmumble/lamprey/pkg/httpx"
-	"github.com/loudmumble/lamprey/pkg/ioc"
 	"github.com/loudmumble/lamprey/pkg/mlanomaly"
-	"github.com/loudmumble/lamprey/pkg/oui"
 	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/reporter"
 	"github.com/loudmumble/lamprey/pkg/scanner"
 	"github.com/loudmumble/lamprey/pkg/target"
 	"github.com/loudmumble/lamprey/pkg/tls"
 )
-
-func isDNSPort(p int) bool { return p == 53 }
-
-// collectDNSThreats parses DNS over UDP/53 and TCP/53 and runs tunneling/DGA
-// heuristics, returning report items.
-// collectDoH flags TLS/HTTPS flows targeting known public DNS-over-HTTPS resolvers.
-func collectDoH(tlsItems []reporter.SummaryItem, packets []*capture.ParsedPacket) []reporter.SummaryItem {
-	var items []reporter.SummaryItem
-	seen := map[string]bool{}
-	add := func(f *dns.Finding) {
-		key := string(f.Type) + "|" + f.Domain
-		if !seen[key] {
-			seen[key] = true
-			items = append(items, f)
-		}
-	}
-	for _, ti := range tlsItems {
-		s := ti.Summary()
-		dstIP, _ := s["dst_ip"].(string)
-		sni, _ := s["sni"].(string)
-		if f, ok := dns.CheckDoH(dstIP, 443, sni); ok {
-			add(f)
-		}
-	}
-	for _, p := range packets {
-		if p.IP == nil {
-			continue
-		}
-		if _, dp, ok := p.L4Ports(); ok && dp == 443 {
-			if f, ok := dns.CheckDoH(p.IP.DstIP, dp, ""); ok {
-				add(f)
-			}
-		}
-	}
-	return items
-}
-
-func collectDNSThreats(packets []*capture.ParsedPacket) []reporter.SummaryItem {
-	det := dns.NewDetector()
-	var items []reporter.SummaryItem
-	for _, p := range packets {
-		src, dst, ok := p.L4Ports()
-		if !ok || (!isDNSPort(src) && !isDNSPort(dst)) || len(p.Payload) == 0 {
-			continue
-		}
-		payload := p.Payload
-		if p.TCP != nil && len(payload) > 2 {
-			payload = payload[2:] // strip TCP/DNS 2-byte length prefix
-		}
-		msg, err := dns.Parse(payload)
-		if err != nil || msg == nil {
-			continue
-		}
-		for _, f := range det.Inspect(msg) {
-			items = append(items, f)
-		}
-	}
-	return items
-}
 
 // tlsFingerprint is a reportable TLS handshake observation.
 type tlsFingerprint struct {
@@ -135,47 +71,6 @@ func fingerprintFrom(ch *tls.ClientHello, srcIP, dstIP string) tlsFingerprint {
 	}
 }
 
-// collectTLS fingerprints TLS ClientHellos. When streams are provided
-// (reassembly enabled), they are preferred since handshakes may span segments.
-func collectTLS(packets []*capture.ParsedPacket, streams []*reassembly.ReassembledStream) []reporter.SummaryItem {
-	var items []reporter.SummaryItem
-	seen := map[string]bool{}
-
-	add := func(ch *tls.ClientHello, src, dst string) {
-		fp := fingerprintFrom(ch, src, dst)
-		key := src + "|" + dst + "|" + fp.JA3
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		items = append(items, fp)
-	}
-
-	for _, s := range streams {
-		if len(s.Data) == 0 || !tls.IsHandshake(s.Data) {
-			continue
-		}
-		if ch, err := tls.ParseClientHello(s.Data); err == nil {
-			add(ch, s.SrcIP, s.DstIP)
-		}
-	}
-	for _, p := range packets {
-		if len(p.Payload) == 0 || !tls.IsHandshake(p.Payload) {
-			continue
-		}
-		ch, err := tls.ParseClientHello(p.Payload)
-		if err != nil {
-			continue
-		}
-		src, dst := "", ""
-		if p.IP != nil {
-			src, dst = p.IP.SrcIP, p.IP.DstIP
-		}
-		add(ch, src, dst)
-	}
-	return items
-}
-
 // collectIDS scans payloads (or reassembled streams) for IDS signature matches.
 func collectIDS(sc *scanner.Scanner, packets []*capture.ParsedPacket, streams []*reassembly.ReassembledStream) []reporter.SummaryItem {
 	var items []reporter.SummaryItem
@@ -207,76 +102,6 @@ func collectIDS(sc *scanner.Scanner, packets []*capture.ParsedPacket, streams []
 	return items
 }
 
-// collectFlows builds bidirectional conversation records.
-func collectFlows(packets []*capture.ParsedPacket) []reporter.SummaryItem {
-	tr := flow.NewTracker()
-	tr.AddMany(packets)
-	var items []reporter.SummaryItem
-	for _, f := range tr.Flows() {
-		items = append(items, f)
-	}
-	return items
-}
-
-// collectIOC matches host IPs, DNS query names, passive-DNS IPs, and TLS
-// JA3/JA4 fingerprints against an IOC database.
-func collectIOC(db *ioc.DB, packets []*capture.ParsedPacket, tlsItems []reporter.SummaryItem) []reporter.SummaryItem {
-	var items []reporter.SummaryItem
-	seen := map[string]bool{}
-	add := func(m ioc.Match) {
-		key := string(m.Type) + "|" + m.Indicator
-		if !seen[key] {
-			seen[key] = true
-			items = append(items, m)
-		}
-	}
-	for _, ti := range tlsItems {
-		s := ti.Summary()
-		if ja3, ok := s["ja3"].(string); ok && ja3 != "" {
-			if m, ok := db.MatchJA3(ja3); ok {
-				add(m)
-			}
-		}
-		if ja4, ok := s["ja4"].(string); ok && ja4 != "" {
-			if m, ok := db.MatchJA4(ja4); ok {
-				add(m)
-			}
-		}
-	}
-	for _, p := range packets {
-		if p.IP != nil {
-			if m, ok := db.MatchIP(p.IP.SrcIP); ok {
-				add(m)
-			}
-			if m, ok := db.MatchIP(p.IP.DstIP); ok {
-				add(m)
-			}
-		}
-		// DNS query names
-		src, dst, ok := p.L4Ports()
-		if ok && (src == 53 || dst == 53) && len(p.Payload) > 0 {
-			payload := p.Payload
-			if p.TCP != nil && len(payload) > 2 {
-				payload = payload[2:]
-			}
-			if msg, err := dns.Parse(payload); err == nil {
-				for _, q := range msg.Questions {
-					if m, ok := db.MatchDomain(q.Name); ok {
-						add(m)
-					}
-				}
-				// Match IPs the query resolved to (passive-DNS IOC).
-				for _, ip := range msg.ResolvedIPs() {
-					if m, ok := db.MatchIP(ip); ok {
-						add(m)
-					}
-				}
-			}
-		}
-	}
-	return items
-}
-
 // hostEnrichment is a reportable per-host enrichment row.
 type hostEnrichment struct {
 	IP           string
@@ -297,55 +122,6 @@ func (h hostEnrichment) Summary() map[string]interface{} {
 		"asn":     h.ASN,
 		"os":      h.OS,
 	}
-}
-
-// collectEnrichment derives per-host vendor (OUI), geolocation (if a DB is
-// loaded), and passive OS fingerprint (from the first SYN seen).
-func collectEnrichment(packets []*capture.ParsedPacket, geo *geoip.DB) []reporter.SummaryItem {
-	type acc struct {
-		mac string
-		fp  *fingerprint.Result
-	}
-	hosts := map[string]*acc{}
-	order := []string{}
-	for _, p := range packets {
-		if p.IP == nil {
-			continue
-		}
-		a := hosts[p.IP.SrcIP]
-		if a == nil {
-			a = &acc{}
-			hosts[p.IP.SrcIP] = a
-			order = append(order, p.IP.SrcIP)
-		}
-		if a.mac == "" && p.Ethernet != nil {
-			a.mac = p.Ethernet.SrcMAC
-		}
-		if a.fp == nil && p.TCP != nil {
-			a.fp = fingerprint.FromSYN(p.TCP, p.IP.TTL)
-		}
-	}
-
-	var items []reporter.SummaryItem
-	for _, ip := range order {
-		a := hosts[ip]
-		e := hostEnrichment{IP: ip, MAC: a.mac}
-		if a.mac != "" {
-			e.Vendor = oui.Describe(a.mac)
-		}
-		if a.fp != nil {
-			e.OS = a.fp.OS
-			e.OSConfidence = a.fp.Confidence
-		}
-		if geo != nil && geo.Count() > 0 {
-			if loc, ok := geo.Lookup(ip); ok {
-				e.Country = loc.Country
-				e.ASN = loc.ASN
-			}
-		}
-		items = append(items, e)
-	}
-	return items
 }
 
 // alertCategories maps report section titles to alert categories.
@@ -369,6 +145,7 @@ func asString(v interface{}) string {
 // alertsFromReport synthesizes alert events from the finding-bearing sections of
 // a built report.
 func alertsFromReport(report *reporter.TrafficReport) []alert.Event {
+	now := time.Now().UTC()
 	var events []alert.Event
 	for _, s := range report.Sections {
 		cat, ok := alertCategories[s.Title]
@@ -377,6 +154,7 @@ func alertsFromReport(report *reporter.TrafficReport) []alert.Event {
 		}
 		for _, row := range s.Data {
 			ev := alert.Event{
+				Time:     now,
 				Category: cat,
 				Severity: firstNonEmpty(asString(row["severity"]), "info"),
 				Fields:   map[string]string{},
@@ -483,38 +261,6 @@ type rollup struct{ m map[string]interface{} }
 
 func (r rollup) Summary() map[string]interface{} { return r.m }
 
-// collectRollups produces top-N summaries: talkers (by bytes), destination
-// ports, and protocols.
-func collectRollups(packets []*capture.ParsedPacket, dissections []map[string]interface{}) []reporter.SummaryItem {
-	bytesByIP := map[string]int{}
-	portCount := map[int]int{}
-	protoCount := map[string]int{}
-	for _, p := range packets {
-		if p.IP != nil {
-			bytesByIP[p.IP.SrcIP] += len(p.RawData)
-		}
-		if _, dp, ok := p.L4Ports(); ok {
-			portCount[dp]++
-		}
-	}
-	for _, d := range dissections {
-		if proto, ok := d["protocol"].(string); ok {
-			protoCount[proto]++
-		}
-	}
-	var items []reporter.SummaryItem
-	for _, kv := range topIntByString(bytesByIP, 5) {
-		items = append(items, rollup{map[string]interface{}{"metric": "top_talker", "key": kv.k, "value": kv.v}})
-	}
-	for _, kv := range topIntByInt(portCount, 5) {
-		items = append(items, rollup{map[string]interface{}{"metric": "top_dst_port", "key": kv.k, "value": kv.v}})
-	}
-	for _, kv := range topIntByString(protoCount, 5) {
-		items = append(items, rollup{map[string]interface{}{"metric": "top_protocol", "key": kv.k, "value": kv.v}})
-	}
-	return items
-}
-
 type skv struct {
 	k string
 	v int
@@ -562,14 +308,6 @@ func topIntByInt(m map[int]int, n int) []ikv {
 type mlRow struct{ m map[string]interface{} }
 
 func (r mlRow) Summary() map[string]interface{} { return r.m }
-
-// collectMLAnomalies builds per-flow feature vectors and scores them with an
-// Isolation Forest, returning the top-N most anomalous flows.
-func collectMLAnomalies(packets []*capture.ParsedPacket, topN int) []reporter.SummaryItem {
-	tr := flow.NewTracker()
-	tr.AddMany(packets)
-	return collectMLAnomaliesFromFlows(tr.Flows(), topN)
-}
 
 func collectMLAnomaliesFromFlows(flows []*flow.Flow, topN int) []reporter.SummaryItem {
 	if len(flows) < 8 { // too few samples for meaningful unsupervised scoring

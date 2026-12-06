@@ -40,3 +40,22 @@ func TestParseQUICv1Andv2Initial(t *testing.T) {
 		t.Error("HTTP payload falsely matched QUIC")
 	}
 }
+
+func TestParseQUICVersionNegotiation(t *testing.T) {
+	// VersionNegotiation: Long Header=1 (0x80), Fixed bit may be 0, Version=0x00000000
+	pkt := make([]byte, 15)
+	pkt[0] = 0x80
+	binary.BigEndian.PutUint32(pkt[1:5], 0)
+	pkt[5] = 2
+	copy(pkt[6:8], []byte{0xaa, 0xbb})
+	pkt[8] = 2
+	copy(pkt[9:11], []byte{0xcc, 0xdd})
+
+	h, ok := ParseLongHeader(pkt)
+	if !ok {
+		t.Fatal("expected QUIC VersionNegotiation packet to parse")
+	}
+	if h.PacketType != "VersionNegotiation" || h.VersionName() != "VersionNegotiation" {
+		t.Errorf("unexpected VersionNegotiation header: %+v", h)
+	}
+}

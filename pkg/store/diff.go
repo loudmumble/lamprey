@@ -9,14 +9,17 @@ type SessionDiff struct {
 	NewHosts      []string `json:"new_hosts,omitempty"`
 	RemovedHosts  []string `json:"removed_hosts,omitempty"`
 	NewPorts      []string `json:"new_ports,omitempty"`
+	RemovedPorts  []string `json:"removed_ports,omitempty"`
 	NewJA3        []string `json:"new_ja3,omitempty"`
+	RemovedJA3    []string `json:"removed_ja3,omitempty"`
 	NewJA4        []string `json:"new_ja4,omitempty"`
+	RemovedJA4    []string `json:"removed_ja4,omitempty"`
 	PacketDelta   int      `json:"packet_delta"`
 	FindingDelta  int      `json:"finding_delta"`
 }
 
 // DiffSessions compares two saved Record snapshots and reports newly observed
-// hosts, open ports, TLS JA3/JA4 fingerprints, and packet/finding deltas.
+// and removed hosts, open ports, TLS JA3/JA4 fingerprints, and packet/finding deltas.
 func DiffSessions(base, current Record) SessionDiff {
 	baseHosts := toStringSet(base.Payload["hosts"])
 	currHosts := toStringSet(current.Payload["hosts"])
@@ -36,8 +39,11 @@ func DiffSessions(base, current Record) SessionDiff {
 		NewHosts:      setDiff(currHosts, baseHosts),
 		RemovedHosts:  setDiff(baseHosts, currHosts),
 		NewPorts:      setDiff(currPorts, basePorts),
+		RemovedPorts:  setDiff(basePorts, currPorts),
 		NewJA3:        setDiff(currJA3, baseJA3),
+		RemovedJA3:    setDiff(baseJA3, currJA3),
 		NewJA4:        setDiff(currJA4, baseJA4),
+		RemovedJA4:    setDiff(baseJA4, currJA4),
 		PacketDelta:   toInt(current.Payload["packets"]) - toInt(base.Payload["packets"]),
 		FindingDelta:  toInt(current.Payload["findings"]) - toInt(base.Payload["findings"]),
 	}

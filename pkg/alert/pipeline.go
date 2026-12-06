@@ -26,16 +26,18 @@ type dedupEntry struct {
 // time-window deduplication, and exponential-backoff retries so slow or
 // failing downstream sinks (such as webhooks) never stall live capture.
 type AsyncSink struct {
-	inner       Sink
-	cfg         AsyncConfig
-	ch          chan Event
-	done        chan struct{}
-	closeOnce   sync.Once
-	closed      atomic.Bool
-	dropped     atomic.Int64
-	mu          sync.Mutex
-	dedup       map[string]*dedupEntry
-	dedupTicker *time.Ticker
+	inner     Sink
+	cfg       AsyncConfig
+	ch        chan Event
+	done      chan struct{}
+	closeOnce sync.Once
+	closeMu   sync.RWMutex
+	closed    atomic.Bool
+	dropped   atomic.Int64
+	mu        sync.Mutex
+	dedup     map[string]*dedupEntry
+	stopTick  chan struct{}
+	tickDone  chan struct{}
 }
 
 // NewAsyncSink starts a background worker wrapping inner. Call Close() to
@@ -58,7 +60,55 @@ func NewAsyncSink(inner Sink, cfg AsyncConfig) *AsyncSink {
 		dedup: make(map[string]*dedupEntry),
 	}
 	go s.run()
+	if cfg.DedupWindow > 0 {
+		interval := cfg.DedupWindow / 2
+		if interval < 10*time.Millisecond {
+			interval = 10 * time.Millisecond
+		}
+		if interval > 30*time.Second {
+			interval = 30 * time.Second
+		}
+		s.stopTick = make(chan struct{})
+		s.tickDone = make(chan struct{})
+		go s.runDedupEviction(interval)
+	}
 	return s
+}
+
+func (s *AsyncSink) runDedupEviction(interval time.Duration) {
+	defer close(s.tickDone)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopTick:
+			return
+		case now := <-ticker.C:
+			s.evictExpiredDedup(now)
+		}
+	}
+}
+
+func (s *AsyncSink) evictExpiredDedup(now time.Time) {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed.Load() {
+		return
+	}
+	s.mu.Lock()
+	var pending []Event
+	for k, ent := range s.dedup {
+		if now.Sub(ent.first) >= s.cfg.DedupWindow {
+			if ent.suppressed > 0 {
+				pending = append(pending, withSuppressedCount(ent.lastEvent, ent.suppressed))
+			}
+			delete(s.dedup, k)
+		}
+	}
+	s.mu.Unlock()
+	for _, ev := range pending {
+		s.enqueue(ev)
+	}
 }
 
 func dedupKey(e Event) string {
@@ -68,6 +118,8 @@ func dedupKey(e Event) string {
 // Emit enqueues an event without blocking. If the queue is full or the sink is
 // already closed, the event is dropped and counted in Dropped().
 func (s *AsyncSink) Emit(e Event) error {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
 	if s.closed.Load() {
 		return fmt.Errorf("alert: async sink is closed")
 	}
@@ -147,6 +199,10 @@ func (s *AsyncSink) deliverWithRetry(e Event) {
 // waits for the background worker to finish.
 func (s *AsyncSink) Close() {
 	s.closeOnce.Do(func() {
+		if s.stopTick != nil {
+			close(s.stopTick)
+		}
+		s.closeMu.Lock()
 		s.closed.Store(true)
 		if s.cfg.DedupWindow > 0 {
 			s.mu.Lock()
@@ -163,6 +219,10 @@ func (s *AsyncSink) Close() {
 			}
 		}
 		close(s.ch)
+		s.closeMu.Unlock()
+		if s.tickDone != nil {
+			<-s.tickDone
+		}
 		<-s.done
 	})
 }

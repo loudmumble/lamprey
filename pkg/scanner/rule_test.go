@@ -83,3 +83,32 @@ func TestTokenizeQuotedSemicolons(t *testing.T) {
 		t.Errorf("content with semicolon wrong: %+v", r.Contents)
 	}
 }
+
+func TestMultiPCREAndFlowbitsIsNotSetOnly(t *testing.T) {
+	rules := `
+alert tcp any any -> any any (msg:"multi-pcre"; pcre:"/alpha/i"; pcre:"/beta[0-9]+/"; sid:100;)
+alert tcp any any -> any any (msg:"notset-only"; flowbits:isnotset,auth_ok; sid:101;)
+`
+	e := NewRuleEngine()
+	n, err := e.LoadSuricataRulesFull([]byte(rules))
+	if err != nil || n != 2 {
+		t.Fatalf("load multi-pcre/isnotset: n=%d err=%v", n, err)
+	}
+	// Only first PCRE matches -> multi-pcre must NOT fire; notset-only fires.
+	hits := e.Scan([]byte("ALPHA only"), "f1")
+	if len(hits) != 1 || hits[0].Name != "notset-only" {
+		t.Fatalf("expected only notset-only hit, got %+v", hits)
+	}
+	// Both PCREs match -> both fire.
+	hits = e.Scan([]byte("ALPHA beta42"), "f2")
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 hits when both PCREs match, got %+v", hits)
+	}
+
+	// Verify .suricata extension in LoadRulesAuto.
+	sc := NewScanner()
+	loaded, err := sc.LoadRulesAuto("custom.SURICATA", []byte(`alert tcp any any -> any any (msg:"s"; content:"EVIL"; sid:1;)`))
+	if err != nil || loaded != 1 {
+		t.Fatalf("LoadRulesAuto(.SURICATA): loaded=%d err=%v", loaded, err)
+	}
+}

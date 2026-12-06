@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/loudmumble/lamprey/pkg/alert"
 	"github.com/loudmumble/lamprey/pkg/anomaly"
@@ -42,6 +43,7 @@ var (
 	analyzeAlertFile    string
 	analyzeAlertFormat  string
 	analyzeAlertWebhook string
+	analyzeAlertDedup   time.Duration
 	analyzeCarveDir     string
 	analyzeSaveFile     string
 	analyzeWorkers      int
@@ -83,7 +85,7 @@ var analyzeCmd = &cobra.Command{
 			if !cmd.Flags().Changed("threshold") && cfg.AnomalyThreshold > 0 {
 				analyzeThreshold = cfg.AnomalyThreshold
 			}
-			if !cmd.Flags().Changed("limit") && cfg.MaxPackets > 0 {
+			if !cmd.Flags().Changed("limit") && cfg.MaxPacketsSet && cfg.MaxPackets > 0 {
 				analyzeLimit = cfg.MaxPackets
 			}
 			if !cmd.Flags().Changed("filter") && cfg.BPFFilter != "" {
@@ -200,19 +202,16 @@ var analyzeCmd = &cobra.Command{
 			}
 		}
 		seenTLS := map[string]bool{}
-		addTLS := func(ch *tls.ClientHello, src, dst string) {
-			ja3 := ch.JA3()
-			key := src + "|" + dst + "|" + ja3
+		addTLS := func(ch *tls.ClientHello, src, dst string, dstPort int) {
+			fp := fingerprintFrom(ch, src, dst)
+			key := src + "|" + dst + "|" + fp.JA3
 			if seenTLS[key] {
 				return
 			}
 			seenTLS[key] = true
-			tlsItems = append(tlsItems, tlsFingerprint{
-				SrcIP: src, DstIP: dst, SNI: ch.SNI, ALPN: ch.ALPN, JA3: ja3, JA4: ch.JA4(),
-				Version: tlsVersionName(ch.LegacyVersion),
-			})
+			tlsItems = append(tlsItems, fp)
 			if analyzeDNS {
-				if f, ok := dns.CheckDoH(dst, 443, ch.SNI); ok {
+				if f, ok := dns.CheckDoH(dst, dstPort, ch.SNI); ok {
 					addDoH(f)
 				}
 			}
@@ -262,7 +261,7 @@ var analyzeCmd = &cobra.Command{
 					re.AddPacket(p)
 				}
 				if det != nil {
-					if !analyzeReassemble || p.UDP != nil {
+					if !analyzeReassemble || p.TCP == nil {
 						for _, f := range det.ScanPacket(p) {
 							credItems = append(credItems, f)
 						}
@@ -338,7 +337,8 @@ var analyzeCmd = &cobra.Command{
 				}
 				if analyzeTLS && len(p.Payload) > 0 && tls.IsHandshake(p.Payload) && p.IP != nil {
 					if ch, err := tls.ParseClientHello(p.Payload); err == nil {
-						addTLS(ch, p.IP.SrcIP, p.IP.DstIP)
+						_, dp, _ := p.L4Ports()
+						addTLS(ch, p.IP.SrcIP, p.IP.DstIP, dp)
 					}
 				}
 				if idsScanner != nil && p.TCP == nil && len(p.Payload) > 0 {
@@ -407,7 +407,7 @@ var analyzeCmd = &cobra.Command{
 			for _, s := range streams {
 				if tls.IsHandshake(s.Data) {
 					if ch, err := tls.ParseClientHello(s.Data); err == nil {
-						addTLS(ch, s.SrcIP, s.DstIP)
+						addTLS(ch, s.SrcIP, s.DstIP, s.DstPort)
 					}
 				}
 			}
@@ -545,24 +545,26 @@ var analyzeCmd = &cobra.Command{
 			fmt.Fprintln(w, rendered)
 		}
 
-		// Optional: emit findings as alerts (file and/or webhook).
+		// Optional: emit findings as alerts (file and/or webhook) with optional dedup & retries.
 		events := alertsFromReport(report)
-		if analyzeAlertFile != "" && len(events) > 0 {
-			f, err := os.OpenFile(analyzeAlertFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if (analyzeAlertFile != "" || analyzeAlertWebhook != "") && len(events) > 0 {
+			sinks, cleanup, err := buildAlertSinksWithDedup(analyzeAlertFile, analyzeAlertFormat, analyzeAlertWebhook, analyzeAlertDedup)
 			if err != nil {
-				return fmt.Errorf("open alert file: %w", err)
-			}
-			defer f.Close()
-			if err := alert.EmitAll(&alert.WriterSink{W: f, Format: analyzeAlertFormat}, events); err != nil {
 				return err
 			}
-			fmt.Fprintf(ew, "Wrote %d alert(s) to %s (%s)\n", len(events), analyzeAlertFile, analyzeAlertFormat)
-		}
-		if analyzeAlertWebhook != "" && len(events) > 0 {
-			if err := alert.EmitAll(alert.NewWebhookSink(analyzeAlertWebhook), events); err != nil {
-				return fmt.Errorf("webhook: %w", err)
+			for _, sink := range sinks {
+				if err := alert.EmitAll(sink, events); err != nil {
+					cleanup()
+					return err
+				}
 			}
-			fmt.Fprintf(ew, "Posted %d alert(s) to webhook\n", len(events))
+			cleanup()
+			if analyzeAlertFile != "" {
+				fmt.Fprintf(ew, "Wrote %d alert(s) to %s (%s)\n", len(events), analyzeAlertFile, analyzeAlertFormat)
+			}
+			if analyzeAlertWebhook != "" {
+				fmt.Fprintf(ew, "Posted %d alert(s) to webhook\n", len(events))
+			}
 		}
 
 		// Optional: carve HTTP artifacts from reassembled streams.
@@ -632,14 +634,7 @@ func buildIDSScanner(rulesFile string) (*scanner.Scanner, error) {
 // loadRulesByExt loads IDS rules into sc, choosing the parser by file extension:
 // .json -> JSON, .rules/.suricata -> Suricata subset, otherwise YAML.
 func loadRulesByExt(sc *scanner.Scanner, path string, data []byte) (int, error) {
-	switch {
-	case strings.HasSuffix(path, ".json"):
-		return sc.LoadRulesJSON(data)
-	case strings.HasSuffix(path, ".rules"), strings.HasSuffix(path, ".suricata"):
-		return sc.LoadSuricataRules(data)
-	default:
-		return sc.LoadRulesYAML(data)
-	}
+	return sc.LoadRulesAuto(path, data)
 }
 
 func init() {
@@ -657,6 +652,7 @@ func init() {
 	analyzeCmd.Flags().StringVar(&analyzeAlertFile, "alert-file", "", "Append findings as alerts to a file")
 	analyzeCmd.Flags().StringVar(&analyzeAlertFormat, "alert-format", "jsonl", "Alert format: jsonl, cef, leef, syslog")
 	analyzeCmd.Flags().StringVar(&analyzeAlertWebhook, "alert-webhook", "", "POST findings as JSON to this webhook URL")
+	analyzeCmd.Flags().DurationVar(&analyzeAlertDedup, "alert-dedup", 0, "Suppress duplicate alerts within this window (0 = disable)")
 	analyzeCmd.Flags().StringVar(&analyzeCarveDir, "carve", "", "Extract HTTP artifacts into this directory (opt-in)")
 	analyzeCmd.Flags().StringVar(&analyzeSaveFile, "save", "", "Append a session record to a JSONL store")
 	analyzeCmd.Flags().IntVar(&analyzeWorkers, "workers", 1, "Concurrent dissection workers (>1 enables the parallel pipeline)")

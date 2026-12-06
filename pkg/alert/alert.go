@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -257,11 +258,15 @@ type WebhookSink struct {
 	URL           string
 	Client        *http.Client
 	BlockLoopback bool
+
+	clientMu            sync.Mutex
+	defaultClient       *http.Client
+	defaultClientLocked bool
 }
 
 // NewWebhookSink creates a webhook sink with a default 5s-timeout SSRF-hardened client.
 func NewWebhookSink(rawURL string) *WebhookSink {
-	return &WebhookSink{URL: rawURL, Client: safeWebhookClient(false)}
+	return &WebhookSink{URL: rawURL}
 }
 
 // Emit POSTs the event as JSON.
@@ -272,7 +277,13 @@ func (s *WebhookSink) Emit(e Event) error {
 	}
 	client := s.Client
 	if client == nil {
-		client = safeWebhookClient(s.BlockLoopback)
+		s.clientMu.Lock()
+		if s.defaultClient == nil || s.defaultClientLocked != s.BlockLoopback {
+			s.defaultClient = safeWebhookClient(s.BlockLoopback)
+			s.defaultClientLocked = s.BlockLoopback
+		}
+		client = s.defaultClient
+		s.clientMu.Unlock()
 	}
 	body, _ := json.Marshal(e)
 	req, err := http.NewRequest(http.MethodPost, s.URL, bytes.NewReader(body))

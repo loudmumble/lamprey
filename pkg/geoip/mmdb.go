@@ -65,9 +65,9 @@ func (db *MMDB) Lookup(ipStr string) (Location, bool) {
 	if ip == nil {
 		return Location{}, false
 	}
-	// For an IPv4 lookup in a 6-capable tree, MaxMind maps v4 into the tree; we
-	// handle the common IPv4-in-IPv4 and IPv4-in-IPv6 cases by using the 4-byte
-	// form when the db is v4, else the 16-byte form.
+	// Per the MaxMind DB spec, IPv4 addresses in an ip_version == 6 tree are
+	// stored in the ::/96 subnet (12 zero bytes followed by the 4 IPv4 bytes),
+	// NOT as IPv4-mapped IPv6 (::ffff:a.b.c.d) which net.IP.To16() returns.
 	var addr []byte
 	if db.ipVersion == 4 {
 		v4 := ip.To4()
@@ -75,6 +75,10 @@ func (db *MMDB) Lookup(ipStr string) (Location, bool) {
 			return Location{}, false
 		}
 		addr = v4
+	} else if v4 := ip.To4(); v4 != nil {
+		var mapped [16]byte
+		copy(mapped[12:], v4)
+		addr = mapped[:]
 	} else {
 		addr = ip.To16()
 		if addr == nil {

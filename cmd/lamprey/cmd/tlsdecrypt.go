@@ -69,7 +69,7 @@ var tlsDecryptCmd = &cobra.Command{
 			HTTP       []map[string]interface{} `json:"http,omitempty"`
 			Creds      []map[string]interface{} `json:"credentials,omitempty"`
 		}
-		var results []connResult
+		results := make([]connResult, 0)
 		decrypted := 0
 
 		for _, cs := range streams {
@@ -127,6 +127,13 @@ var tlsDecryptCmd = &cobra.Command{
 				}
 				for _, m := range httpx.Parse(data) {
 					r.HTTP = append(r.HTTP, m.Summary(srcIP, dstIP))
+					if tlsdScan && m.Decoded && len(m.Body) > 0 {
+						for _, f := range det.ScanPayload(m.Body) {
+							f.SrcIP, f.DstIP = srcIP, dstIP
+							f.SrcPort, f.DstPort = srcPort, dstPort
+							r.Creds = append(r.Creds, f.Summary())
+						}
+					}
 				}
 			}
 			scanDir(cliFull, cs.SrcIP, cs.SrcPort, cs.DstIP, cs.DstPort)

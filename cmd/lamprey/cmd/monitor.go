@@ -18,6 +18,8 @@ import (
 var (
 	monitorFilter       string
 	monitorRules        string
+	monitorSuricata     string
+	monitorIOC          string
 	monitorDuration     time.Duration
 	monitorAlertFile    string
 	monitorAlertFormat  string
@@ -50,11 +52,15 @@ var monitorCmd = &cobra.Command{
 			return err
 		}
 		defer cleanup()
-		engine, err := newLiveEngine(sinks, monitorRules, 2.0)
+		engine, err := newLiveEngineWithOpts(sinks, liveEngineOptions{
+			RulesFile:    monitorRules,
+			SuricataFile: monitorSuricata,
+			IOCFile:      monitorIOC,
+			Threshold:    2.0,
+		})
 		if err != nil {
 			return err
 		}
-		defer engine.flush()
 
 		ctx, cancel := context.WithCancel(cmd.Context())
 		defer cancel()
@@ -121,6 +127,25 @@ var monitorCmd = &cobra.Command{
 			}
 			return true
 		})
+		flushed := engine.flushDetect()
+		for i := range flushed {
+			var sp, dp int
+			if flushed[i].Fields != nil {
+				_, _ = fmt.Sscanf(flushed[i].Fields["src_port"], "%d", &sp)
+				_, _ = fmt.Sscanf(flushed[i].Fields["dst_port"], "%d", &dp)
+			}
+			if sp > 0 && dp > 0 {
+				if proc, found := attr.Lookup(flushed[i].Src, sp, flushed[i].Dst, dp); found {
+					if flushed[i].Fields == nil {
+						flushed[i].Fields = map[string]string{}
+					}
+					flushed[i].Fields["process"] = proc.String()
+					flushed[i].Fields["pid"] = fmt.Sprintf("%d", proc.PID)
+				}
+			}
+		}
+		engine.emitAll(flushed)
+		alerts += len(flushed)
 		fmt.Fprintf(ew, "\nObserved %d packet(s); %d alert(s).\n", matched, alerts)
 		return err
 	},
@@ -145,6 +170,8 @@ func printMonitor(w interface{ Write([]byte) (int, error) }, proto, proc string,
 func init() {
 	monitorCmd.Flags().StringVar(&monitorFilter, "filter", "", "Capture filter (e.g. \"tcp and port 443\")")
 	monitorCmd.Flags().StringVar(&monitorRules, "rules", "", "Additional IDS rules file (.yaml/.json/.rules)")
+	monitorCmd.Flags().StringVar(&monitorSuricata, "suricata", "", "Advanced Suricata rules file (headers, multi-content, PCRE, flowbits)")
+	monitorCmd.Flags().StringVar(&monitorIOC, "ioc", "", "Local IOC feed file (IPs/domains/JA3/JA4) to match live")
 	monitorCmd.Flags().DurationVar(&monitorDuration, "duration", 0, "Stop after this duration (e.g. 60s)")
 	monitorCmd.Flags().StringVar(&monitorAlertFile, "alert-file", "", "Append findings as alerts to a file")
 	monitorCmd.Flags().StringVar(&monitorAlertFormat, "alert-format", "jsonl", "Alert format: jsonl, cef, leef, syslog")

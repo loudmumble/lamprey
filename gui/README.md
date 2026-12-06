@@ -1,19 +1,25 @@
-# README
+# Lamprey Desktop GUI
 
-## About
+Cross-platform desktop dashboard for Lamprey built with [Wails v2](https://wails.io/) (Go backend + React/TypeScript frontend).
 
-This is the official Wails React-TS template.
+## Features
 
-You can configure the project by editing `wails.json`. More information about the project settings can be found
-here: https://wails.io/docs/reference/project-config
+- **Full v2 PCAP/PCAPNG Analysis**: Drag-and-drop or file-picker PCAP analysis covering protocol dissection, reassembled TCP & HTTP credential detection, anomalies/beacons, DNS tunneling/DGA/DoH, TLS JA3/JA4 & certificate warnings, IDS signatures, HTTP transactions, bidirectional flows, host enrichment, rollups, and ML anomalies.
+- **Live Interface Sniffing**: Real-time packet capture with live dissection, windowed TCP reassembly, IDS/credential/DNS/anomaly alerts, and search filtering.
+- **IDS Rule Manager**: Inspect built-in signatures, add/remove custom rules, or import `.yaml`/`.json`/`.rules`/`.suricata` rule files at runtime.
+- **Report Export**: Export analyzed captures as HTML, JSON, SARIF, CSV, YAML, or Markdown.
 
-## Live Development
+## Development & Building
 
-To run in live development mode, run `wails dev` in the project directory. This will run a Vite development
-server that will provide very fast hot reload of your frontend changes. If you want to develop in a browser
-and have access to your Go methods, there is also a dev server that runs on http://localhost:34115. Connect
-to this in your browser, and you can call your Go code from devtools.
+```bash
+# Run Go backend tests
+cd gui
+go vet ./...
+go test -race ./...
 
-## Building
+# Live development (requires Wails CLI & Node.js)
+wails dev
 
-To build a redistributable, production mode package, use `wails build`.
+# Production desktop build
+wails build
+```

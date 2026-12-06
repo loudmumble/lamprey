@@ -16,6 +16,9 @@ func TestRotatingPcapWriterAndParseByteSize(t *testing.T) {
 	if _, err := ParseByteSize("-5MB"); err == nil {
 		t.Error("expected error for negative byte size")
 	}
+	if _, err := ParseByteSize("99999999999GB"); err == nil {
+		t.Error("expected overflow error for huge GB byte size")
+	}
 
 	dir := t.TempDir()
 	base := filepath.Join(dir, "cap.pcap")

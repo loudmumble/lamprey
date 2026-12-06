@@ -82,10 +82,11 @@ func (c *WSClient) IsSubscribed(event string) bool {
 }
 
 type wsConnState struct {
-	conn *websocket.Conn
-	send chan []byte
-	mu   sync.RWMutex
-	subs map[string]bool
+	conn   *websocket.Conn
+	send   chan []byte
+	mu     sync.RWMutex
+	subs   map[string]bool
+	closed bool
 }
 
 func (c *wsConnState) isSubscribed(event string) bool {
@@ -95,6 +96,28 @@ func (c *wsConnState) isSubscribed(event string) bool {
 		return true
 	}
 	return c.subs[event]
+}
+
+func (c *wsConnState) enqueue(msg []byte) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return
+	}
+	select {
+	case c.send <- msg:
+	default:
+		// Slow client queue full: drop message rather than stalling capture.
+	}
+}
+
+func (c *wsConnState) closeSend() {
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.send)
+	}
+	c.mu.Unlock()
 }
 
 type wsControlMsg struct {
@@ -110,6 +133,7 @@ type StreamServer struct {
 	TLSCertFile     string   // optional TLS certificate file (enables wss://)
 	TLSKeyFile      string   // optional TLS private key file
 	AllowedOrigins  []string // optional explicit origin allowlist
+	ReplayOnConnect bool     // replay buffered messageLog to newly connected clients
 	MaxMessageLog   int
 	clients         map[string]*WSClient
 	messageLog      []*WSMessage
@@ -205,11 +229,7 @@ func (s *StreamServer) Broadcast(message *WSMessage) []string {
 		if !st.isSubscribed(message.Event) {
 			continue
 		}
-		select {
-		case st.send <- jsonBytes:
-		default:
-			// Slow client queue full: drop message rather than stalling capture.
-		}
+		st.enqueue(jsonBytes)
 	}
 
 	return recipients
@@ -300,6 +320,13 @@ func (s *StreamServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	s.wsConns[conn] = st
+	var replay [][]byte
+	if s.ReplayOnConnect && len(s.messageLog) > 0 {
+		replay = make([][]byte, 0, len(s.messageLog))
+		for _, m := range s.messageLog {
+			replay = append(replay, []byte(m.ToJSON()))
+		}
+	}
 	s.mu.Unlock()
 
 	done := make(chan struct{})
@@ -314,11 +341,15 @@ func (s *StreamServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	for _, msg := range replay {
+		st.enqueue(msg)
+	}
+
 	defer func() {
 		s.mu.Lock()
 		delete(s.wsConns, conn)
 		s.mu.Unlock()
-		close(st.send)
+		st.closeSend()
 		<-done
 		_ = conn.Close()
 	}()
@@ -348,6 +379,33 @@ func (s *StreamServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 
 // Start starts the WebSocket server in a background goroutine.
 func (s *StreamServer) Start() map[string]interface{} {
+	if (s.TLSCertFile != "") != (s.TLSKeyFile != "") {
+		err := fmt.Errorf("both tls cert and key files must be specified together")
+		log.Printf("StreamServer TLS config error: %v", err)
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+		info := s.GetServerInfo()
+		info["error"] = err.Error()
+		return info
+	}
+
+	useTLS := s.TLSCertFile != "" && s.TLSKeyFile != ""
+	var tlsCert tls.Certificate
+	if useTLS {
+		var err error
+		tlsCert, err = tls.LoadX509KeyPair(s.TLSCertFile, s.TLSKeyFile)
+		if err != nil {
+			log.Printf("StreamServer TLS load error: %v", err)
+			s.mu.Lock()
+			s.running = false
+			s.mu.Unlock()
+			info := s.GetServerInfo()
+			info["error"] = err.Error()
+			return info
+		}
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.wsHandler)
 
@@ -363,7 +421,6 @@ func (s *StreamServer) Start() map[string]interface{} {
 		return info
 	}
 
-	useTLS := s.TLSCertFile != "" && s.TLSKeyFile != ""
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -371,7 +428,10 @@ func (s *StreamServer) Start() map[string]interface{} {
 		IdleTimeout:       60 * time.Second,
 	}
 	if useTLS {
-		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		srv.TLSConfig = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{tlsCert},
+		}
 	}
 
 	s.mu.Lock()
@@ -382,7 +442,7 @@ func (s *StreamServer) Start() map[string]interface{} {
 	go func() {
 		var serveErr error
 		if useTLS {
-			serveErr = srv.ServeTLS(ln, s.TLSCertFile, s.TLSKeyFile)
+			serveErr = srv.ServeTLS(ln, "", "")
 		} else {
 			serveErr = srv.Serve(ln)
 		}

@@ -82,7 +82,7 @@ func ParseLongHeader(payload []byte) (*PacketHeader, bool) {
 }
 
 func isKnownVersion(v uint32) bool {
-	if v == Version1 || v == Version2 {
+	if v == 0 || v == Version1 || v == Version2 {
 		return true
 	}
 	// IETF QUIC drafts: 0xff000000..0xff0000ff
@@ -93,6 +93,9 @@ func isKnownVersion(v uint32) bool {
 }
 
 func decodePacketType(ver uint32, raw uint8) string {
+	if ver == 0 {
+		return "VersionNegotiation"
+	}
 	if ver == Version2 {
 		// RFC 9369 swaps packet type bits compared to v1
 		switch raw {

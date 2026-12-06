@@ -10,8 +10,24 @@ export function AnalyzePCAP(arg1) {
   return window['go']['main']['App']['AnalyzePCAP'](arg1);
 }
 
+export function ExportReport(arg1, arg2) {
+  return window['go']['main']['App']['ExportReport'](arg1, arg2);
+}
+
 export function ListInterfaces() {
   return window['go']['main']['App']['ListInterfaces']();
+}
+
+export function ListSignatures() {
+  return window['go']['main']['App']['ListSignatures']();
+}
+
+export function LoadRulesFile() {
+  return window['go']['main']['App']['LoadRulesFile']();
+}
+
+export function RemoveSignature(arg1) {
+  return window['go']['main']['App']['RemoveSignature'](arg1);
 }
 
 export function SelectPCAPFile() {

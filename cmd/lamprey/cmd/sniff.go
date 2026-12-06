@@ -24,6 +24,8 @@ var (
 	sniffDuration     time.Duration
 	sniffQuiet        bool
 	sniffRules        string
+	sniffSuricata     string
+	sniffIOC          string
 	sniffAlertFile    string
 	sniffAlertFormat  string
 	sniffAlertWebhook string
@@ -56,6 +58,9 @@ var sniffCmd = &cobra.Command{
 			return err
 		}
 
+		if sniffRotateSize != "" && sniffWrite == "" {
+			return fmt.Errorf("--rotate-size requires --write")
+		}
 		var pcapWriter interface {
 			WritePacket(float64, []byte) error
 		}
@@ -95,11 +100,15 @@ var sniffCmd = &cobra.Command{
 			return err
 		}
 		defer cleanup()
-		engine, err := newLiveEngine(sinks, sniffRules, 2.0)
+		engine, err := newLiveEngineWithOpts(sinks, liveEngineOptions{
+			RulesFile:    sniffRules,
+			SuricataFile: sniffSuricata,
+			IOCFile:      sniffIOC,
+			Threshold:    2.0,
+		})
 		if err != nil {
 			return err
 		}
-		defer engine.flush()
 
 		// Prefer an in-kernel BPF filter when the expression supports it.
 		bpfProg, kernelBPF := filter.CompileBPF(sniffFilter)
@@ -138,7 +147,9 @@ var sniffCmd = &cobra.Command{
 			}
 			return true
 		})
+		flushed := engine.flush()
 		mu.Lock()
+		alerts += len(flushed)
 		finalMatched, finalAlerts := matched, alerts
 		mu.Unlock()
 		fmt.Fprintf(ew, "\nCaptured %d matching packet(s); %d alert(s).\n", finalMatched, finalAlerts)
@@ -183,6 +194,8 @@ func init() {
 	sniffCmd.Flags().DurationVar(&sniffDuration, "duration", 0, "Stop after this duration (e.g. 30s)")
 	sniffCmd.Flags().BoolVar(&sniffQuiet, "quiet", false, "Suppress per-packet output")
 	sniffCmd.Flags().StringVar(&sniffRules, "rules", "", "Additional IDS rules file (.yaml/.json/.rules)")
+	sniffCmd.Flags().StringVar(&sniffSuricata, "suricata", "", "Advanced Suricata rules file (headers, multi-content, PCRE, flowbits)")
+	sniffCmd.Flags().StringVar(&sniffIOC, "ioc", "", "Local IOC feed file (IPs/domains/JA3/JA4) to match live")
 	sniffCmd.Flags().StringVar(&sniffAlertFile, "alert-file", "", "Append live findings as alerts to a file")
 	sniffCmd.Flags().StringVar(&sniffAlertFormat, "alert-format", "jsonl", "Alert format: jsonl, cef, leef, syslog")
 	sniffCmd.Flags().StringVar(&sniffAlertWebhook, "alert-webhook", "", "POST live findings as JSON to this webhook URL")

@@ -17,12 +17,12 @@ When I say 'verify' or 'run a loop', systematically: 1) Build the project first,
 Real-time network traffic analysis and IDS. Sniffs live interfaces or parses PCAP files to identify protocols, detect credential leaks, profile hosts, and flag statistical anomalies using a high-performance pure-Go signature engine with no libpcap dependency.
 
 ## Tech Stack
-- Go 1.24.2
+- Go 1.26
 - cobra (CLI)
 - gorilla/websocket (WebSocket streaming server)
 - gopkg.in/yaml.v3 (YAML output)
-- google/gopacket v1.1.19 (live capture)
-- Custom JSON-RPC 2.0 over stdio (MCP server)
+- google/gopacket v1.1.19 (live capture / PCAPNG)
+- Custom JSON-RPC 2.0 over stdio (MCP server: tools, resources, prompts)
 - CGO_ENABLED=0, no libpcap required for PCAP analysis
 - Module: `github.com/loudmumble/lamprey`
 
@@ -48,42 +48,53 @@ make test-short     # Short output test run
 ## Project Structure
 ```
 cmd/lamprey/cmd/
-  root.go           Cobra root command, version
-  analyze.go        Full PCAP analysis + report
+  root.go           Cobra root command, version, darkwarden/marshald flags
+  analyze.go        Full chunked-streaming PCAP analysis + report
   detect.go         Credential-focused scan
   hosts.go          Host discovery and profiling
-  stream.go         WebSocket streaming server
-  serve.go          MCP server (stdio JSON-RPC)
+  history.go        Saved session listing and baseline-vs-current diff
+  scan.go           Standalone IDS signature & Suricata rule scanner
+  rules.go          IDS & Suricata rule validation and listing
+  sniff.go          Live interface capture with kernel BPF, rotating PCAP, alerts
+  monitor.go        Live detection + optional syscalld process attribution
+  probe.go          Active TCP connect scan, banner grab, CIDR discovery
+  tlsdecrypt.go     TLS 1.3/1.2 decryption via SSLKEYLOGFILE
+  stream.go         WebSocket streaming server (ws/wss, Bearer auth, replay, live alerts)
+  serve.go          MCP server (stdio JSON-RPC: tools, resources, prompts)
+internal/
+  darkwarden/       mTLS SVID enrollment, renewal, and denylist client
+  marshald/         Ed25519 agent registry registration client
 pkg/
   config/           LampreyConfig struct, OutputFormat enum
-  capture/          Pure-Go PCAP parser (no libpcap)
+  capture/          Pure-Go PCAP/PCAPNG parser + rotating PCAP writer (no libpcap)
   dissector/        Protocol ID by port map + payload signatures
-  detector/         Credential detection via regex patterns
-  anomaly/          Statistical anomaly detection, per-flow baselines
+  detector/         Credential detection via regex patterns + entropy/validators
+  anomaly/          Statistical anomaly, ARP spoof, ICMP sweep, and C2 beacon detection
   target/           Host profiling (services, OS hints, peers)
-  reassembly/       TCP stream reassembly (ordered, deduplicated byte streams)
-  dns/              DNS parsing + tunneling/DGA detection
-  tls/              TLS ClientHello/ServerHello parsing, JA3/JA4 fingerprints
-  scanner/          Aho-Corasick IDS engine (rule files + Suricata subset)
-  filter/           tcpdump-style packet filter language (pure Go)
+  reassembly/       TCP stream reassembly (ordered, deduplicated, windowed live flush)
+  dns/              DNS parsing + tunneling/DGA/DoH detection
+  tls/              TLS ClientHello/ServerHello/Certificate parsing, JA3/JA4 fingerprints
+  quic/             Pure-Go QUIC v1/v2/VersionNegotiation long-header detection
+  scanner/          Aho-Corasick IDS engine + Suricata headers/multi-PCRE/flowbits
+  filter/           tcpdump-style packet filter language + classic kernel BPF compiler
   flow/             Bidirectional flow/conversation accounting
-  oui/              MAC OUI vendor lookup
+  oui/              MAC OUI vendor lookup (expanded IEEE registry)
   fingerprint/      p0f-style passive OS fingerprinting
-  geoip/            CSV-based GeoIP/ASN enrichment (optional)
-  ioc/              Local IOC (IP/domain/hash) matching
-  httpx/            HTTP/1.x parser (chunked + gzip/deflate decode, transactions)
+  geoip/            MaxMind .mmdb and CSV GeoIP/ASN enrichment (optional)
+  ioc/              Local IOC (IP/domain/hash/JA3/JA4) matching
+  httpx/            HTTP/1.x parser (chunked + gzip/zlib deflate decode, transactions)
   tlsdecrypt/       TLS 1.3/1.2 decryption from an NSS key-log (SSLKEYLOGFILE)
   probe/            Active recon (TCP connect scan, banners, CIDR discovery)
   mlanomaly/        Isolation Forest (unsupervised ML anomaly detection)
   hostattr/         Flow→process attribution via syscalld (optional, build-tagged)
   pipeline/         Generic order-preserving concurrent worker pool
-  alert/            Alert formatters (CEF/LEEF/syslog/JSONL) + file/webhook sinks
-  carve/            HTTP artifact extraction (opt-in)
-  store/            Append-only JSONL session persistence
+  alert/            Alert formatters (CEF/LEEF/syslog/JSONL), SSRF-hardened webhooks, async dedup/retry pipeline
+  carve/            HTTP artifact extraction (opt-in, os.OpenRoot confined)
+  store/            Append-only JSONL session persistence + session diffing
   reporter/         Report assembly (JSON, Markdown, CSV, YAML, SARIF, HTML)
-  stream/           WebSocket streaming server
-  mcp/              MCP tool definitions (lamprey_analyze, lamprey_credentials, lamprey_hosts, lamprey_report)
-gui/                Wails desktop GUI (live sniffing dashboard)
+  stream/           WebSocket streaming server (CSWSH origin check, Bearer auth, TLS, replay)
+  mcp/              MCP tools, resources (`lamprey://...`), and prompts
+gui/                Wails desktop GUI (full v2 PCAP analysis, live sniffing, IDS rule manager, report export)
 main.go             Entry point
 smithery.yaml       MCP server config
 test.pcap           Test PCAP fixture

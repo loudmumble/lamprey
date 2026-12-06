@@ -50,10 +50,11 @@ type Scanner struct {
 	Signatures []Signature
 	mu         sync.RWMutex
 
-	dirty  bool
-	hasCI  bool
-	csAuto *automaton // case-sensitive patterns
-	ciAuto *automaton // case-insensitive patterns (built on lowercased bytes)
+	dirty      bool
+	hasCI      bool
+	csAuto     *automaton // case-sensitive patterns
+	ciAuto     *automaton // case-insensitive patterns (built on lowercased bytes)
+	ciPatterns [][]byte   // precomputed lowercased patterns parallel to Signatures
 }
 
 // NewScanner creates an empty Scanner.
@@ -67,6 +68,30 @@ func (s *Scanner) AddSignature(sig Signature) {
 	defer s.mu.Unlock()
 	s.Signatures = append(s.Signatures, sig)
 	s.dirty = true
+}
+
+// RemoveSignature removes the first signature matching name and marks the
+// automata for rebuild. Returns true if a signature was removed.
+func (s *Scanner) RemoveSignature(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, sig := range s.Signatures {
+		if sig.Name == name {
+			s.Signatures = append(s.Signatures[:i], s.Signatures[i+1:]...)
+			s.dirty = true
+			return true
+		}
+	}
+	return false
+}
+
+// ListSignatures returns a snapshot copy of all registered signatures.
+func (s *Scanner) ListSignatures() []Signature {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Signature, len(s.Signatures))
+	copy(out, s.Signatures)
+	return out
 }
 
 // ClearSignatures removes all signatures.
@@ -100,13 +125,16 @@ func toLower(b []byte) []byte {
 func (s *Scanner) rebuild() {
 	cs := newAutomaton()
 	ci := newAutomaton()
+	ciPats := make([][]byte, len(s.Signatures))
 	hasCI := false
 	for i, sig := range s.Signatures {
 		if len(sig.Pattern) == 0 {
 			continue
 		}
 		if sig.Nocase {
-			ci.add(toLower(sig.Pattern), i)
+			lp := toLower(sig.Pattern)
+			ciPats[i] = lp
+			ci.add(lp, i)
 			hasCI = true
 		} else {
 			cs.add(sig.Pattern, i)
@@ -116,6 +144,7 @@ func (s *Scanner) rebuild() {
 	ci.build()
 	s.csAuto = cs
 	s.ciAuto = ci
+	s.ciPatterns = ciPats
 	s.hasCI = hasCI
 	s.dirty = false
 }
@@ -184,13 +213,18 @@ func (s *Scanner) scanLinearAllLocked(data []byte) []Finding {
 	if s.hasCI {
 		lower = toLower(data)
 	}
-	for _, sig := range s.Signatures {
+	for i, sig := range s.Signatures {
 		if len(sig.Pattern) == 0 {
 			continue
 		}
 		hay, needle := data, sig.Pattern
 		if sig.Nocase {
-			hay, needle = lower, toLower(sig.Pattern)
+			hay = lower
+			if i < len(s.ciPatterns) && s.ciPatterns[i] != nil {
+				needle = s.ciPatterns[i]
+			} else {
+				needle = toLower(sig.Pattern)
+			}
 		}
 		for idx := 0; idx <= len(hay)-len(needle); {
 			off := bytes.Index(hay[idx:], needle)

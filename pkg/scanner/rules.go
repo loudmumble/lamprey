@@ -65,14 +65,14 @@ func (s *Scanner) LoadRulesJSON(data []byte) (int, error) {
 	return s.loadRuleFiles(rules)
 }
 
-// LoadRulesAuto detects the rule file format by extension (.json, .rules, or
-// YAML) and registers all parsed signatures.
+// LoadRulesAuto detects the rule file format by extension (.json, .rules,
+// .suricata, or YAML) and registers all parsed signatures.
 func (s *Scanner) LoadRulesAuto(path string, data []byte) (int, error) {
 	lower := strings.ToLower(path)
 	switch {
 	case strings.HasSuffix(lower, ".json"):
 		return s.LoadRulesJSON(data)
-	case strings.HasSuffix(lower, ".rules"):
+	case strings.HasSuffix(lower, ".rules"), strings.HasSuffix(lower, ".suricata"):
 		return s.LoadSuricataRules(data)
 	default:
 		return s.LoadRulesYAML(data)

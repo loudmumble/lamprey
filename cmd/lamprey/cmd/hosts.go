@@ -42,11 +42,15 @@ var hostsCmd = &cobra.Command{
 
 		fmt.Fprintf(w, "Discovered %d host(s):\n", len(allHosts))
 		for _, h := range allHosts {
-			ports := make([]string, 0)
+			portNums := make([]int, 0, len(h.Services))
 			for p := range h.Services {
-				ports = append(ports, fmt.Sprintf("%d", p))
+				portNums = append(portNums, p)
 			}
-			sort.Strings(ports)
+			sort.Ints(portNums)
+			ports := make([]string, len(portNums))
+			for i, p := range portNums {
+				ports[i] = fmt.Sprintf("%d", p)
+			}
 			osStr := strings.Join(h.OSHints, ", ")
 			if osStr == "" {
 				osStr = "?"

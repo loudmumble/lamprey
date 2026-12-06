@@ -3,16 +3,16 @@ startCommand:
   configSchema:
     type: object
     properties:
-      outputDir:
+      allowedDir:
         type: string
-        description: "Directory for analysis reports and output"
+        description: "Optional root directory confining MCP PCAP and rules file access"
   exampleConfig:
-    outputDir: "./lamprey-data"
+    allowedDir: "./lamprey-data"
   commandFunction: |-
     (config) => ({
       command: './build/lamprey',
       args: ['serve'],
       env: {
-        LAMPREY_OUTPUT_DIR: config.outputDir || ''
+        LAMPREY_ALLOWED_DIR: config.allowedDir || ''
       }
     })

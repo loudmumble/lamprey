@@ -60,7 +60,7 @@ var rootCmd = &cobra.Command{
 					token = os.Getenv("DARKWARDEN_JOIN_TOKEN")
 				}
 				if token == "" {
-					return nil
+					return fmt.Errorf("darkwarden: no saved SVID in %s and no --dw-token / DARKWARDEN_JOIN_TOKEN provided", svidDir)
 				}
 				trustCA := []byte(dwCA)
 				if len(trustCA) == 0 {

@@ -31,13 +31,14 @@ type Rule struct {
 	Severity         string
 	Header           *RuleHeader // optional L3/L4 header constraints
 	Contents         []Content
-	PCRE             *regexp.Regexp
-	FlowbitsIsset    []string // all must be set for the rule to fire
-	FlowbitsIsNotSet []string // none may be set for the rule to fire
-	FlowbitsSet      []string // set when the rule's content/pcre criteria match
-	FlowbitsUnset    []string // cleared when the rule's criteria match
-	FlowbitsToggle   []string // inverted when the rule's criteria match
-	NoAlert          bool     // flowbits:noalert — match (set bits) but don't report
+	PCRE             *regexp.Regexp   // first PCRE (retained for backward compatibility)
+	PCREs            []*regexp.Regexp // all PCREs (every one must match)
+	FlowbitsIsset    []string         // all must be set for the rule to fire
+	FlowbitsIsNotSet []string         // none may be set for the rule to fire
+	FlowbitsSet      []string         // set when the rule's content/pcre criteria match
+	FlowbitsUnset    []string         // cleared when the rule's criteria match
+	FlowbitsToggle   []string         // inverted when the rule's criteria match
+	NoAlert          bool             // flowbits:noalert — match (set bits) but don't report
 }
 
 // RuleHit is a reported rule match.
@@ -226,8 +227,17 @@ func (e *RuleEngine) ScanWithMeta(payload []byte, flowKey string, meta *PacketMe
 		if len(r.Contents) > 0 {
 			offset, matched = r.matchContents(payload)
 		}
-		if matched && r.PCRE != nil {
-			matched = r.PCRE.Match(payload)
+		if matched {
+			if len(r.PCREs) > 0 {
+				for _, re := range r.PCREs {
+					if re != nil && !re.Match(payload) {
+						matched = false
+						break
+					}
+				}
+			} else if r.PCRE != nil {
+				matched = r.PCRE.Match(payload)
+			}
 		}
 		if !matched {
 			continue

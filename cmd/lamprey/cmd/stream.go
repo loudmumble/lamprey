@@ -44,6 +44,9 @@ var streamCmd = &cobra.Command{
 		server.AuthToken = tok
 		server.TLSCertFile = streamTLSCert
 		server.TLSKeyFile = streamTLSKey
+		if streamPcap != "" {
+			server.ReplayOnConnect = true
+		}
 
 		info := server.Start()
 		if errMsg, ok := info["error"].(string); ok && errMsg != "" {
@@ -57,6 +60,10 @@ var streamCmd = &cobra.Command{
 		fmt.Fprintf(w, "Streaming server started on %s://%s:%v/ws\n", scheme, info["host"], info["port"])
 
 		diss := dissector.NewProtocolDissector(true)
+		engine, err := newLiveEngine(nil, "", 2.0)
+		if err != nil {
+			return err
+		}
 		ctx, cancel := context.WithCancel(cmd.Context())
 		defer cancel()
 
@@ -73,7 +80,7 @@ var streamCmd = &cobra.Command{
 				return fmt.Errorf("read/parse PCAP: %w", err)
 			}
 			fmt.Fprintf(w, "Broadcasting %d packets from %s to connected clients.\n", len(packets), streamPcap)
-			feedPackets(server, diss, packets)
+			feedPacketsWithEngine(server, diss, engine, packets)
 			fmt.Fprintf(w, "Done broadcasting. Server still listening; Ctrl-C to stop.\n")
 		case streamIface != "":
 			fmt.Fprintf(w, "Live-streaming from %s. Ctrl-C to stop.\n", streamIface)
@@ -81,7 +88,7 @@ var streamCmd = &cobra.Command{
 			cap := capture.NewPacketCapture()
 			go func() {
 				liveErrCh <- cap.StartLiveCaptureCtx(ctx, streamIface, func(p *capture.ParsedPacket) bool {
-					broadcastPacket(server, diss, p)
+					broadcastPacketWithEngine(server, diss, engine, p)
 					return true
 				})
 			}()
@@ -110,12 +117,35 @@ var streamCmd = &cobra.Command{
 
 // feedPackets dissects and broadcasts a batch of packets, then a summary event.
 func feedPackets(server *stream.StreamServer, diss *dissector.ProtocolDissector, packets []*capture.ParsedPacket) {
+	feedPacketsWithEngine(server, diss, nil, packets)
+}
+
+func feedPacketsWithEngine(server *stream.StreamServer, diss *dissector.ProtocolDissector, engine *liveEngine, packets []*capture.ParsedPacket) {
 	protoCounts := map[string]int{}
+	alertCount := 0
 	for _, p := range packets {
-		d := broadcastPacket(server, diss, p)
+		d, nAlerts := broadcastPacketWithEngine(server, diss, engine, p)
 		protoCounts[string(d.Protocol)]++
+		alertCount += nAlerts
 	}
-	data := map[string]interface{}{"packet_count": len(packets)}
+	if engine != nil {
+		for _, ev := range engine.flushDetect() {
+			alertCount++
+			server.Broadcast(&stream.WSMessage{
+				Event: "alert",
+				Data: map[string]interface{}{
+					"category": ev.Category,
+					"severity": ev.Severity,
+					"name":     ev.Name,
+					"message":  ev.Message,
+					"src_ip":   ev.Src,
+					"dst_ip":   ev.Dst,
+				},
+				Timestamp: float64(ev.Time.Unix()),
+			})
+		}
+	}
+	data := map[string]interface{}{"packet_count": len(packets), "alert_count": alertCount}
 	for k, v := range protoCounts {
 		data["proto_"+k] = v
 	}
@@ -123,6 +153,11 @@ func feedPackets(server *stream.StreamServer, diss *dissector.ProtocolDissector,
 }
 
 func broadcastPacket(server *stream.StreamServer, diss *dissector.ProtocolDissector, p *capture.ParsedPacket) *dissector.DissectionResult {
+	d, _ := broadcastPacketWithEngine(server, diss, nil, p)
+	return d
+}
+
+func broadcastPacketWithEngine(server *stream.StreamServer, diss *dissector.ProtocolDissector, engine *liveEngine, p *capture.ParsedPacket) (*dissector.DissectionResult, int) {
 	d := diss.Dissect(p)
 	data := map[string]interface{}{"protocol": string(d.Protocol), "cleartext": d.IsCleartext()}
 	if p.IP != nil {
@@ -134,7 +169,26 @@ func broadcastPacket(server *stream.StreamServer, diss *dissector.ProtocolDissec
 		data["dst_port"] = dp
 	}
 	server.Broadcast(&stream.WSMessage{Event: "packet", Data: data, Timestamp: p.Timestamp})
-	return d
+	alertCount := 0
+	if engine != nil {
+		_, events := engine.detect(p)
+		for _, ev := range events {
+			alertCount++
+			server.Broadcast(&stream.WSMessage{
+				Event: "alert",
+				Data: map[string]interface{}{
+					"category": ev.Category,
+					"severity": ev.Severity,
+					"name":     ev.Name,
+					"message":  ev.Message,
+					"src_ip":   ev.Src,
+					"dst_ip":   ev.Dst,
+				},
+				Timestamp: p.Timestamp,
+			})
+		}
+	}
+	return d, alertCount
 }
 
 func init() {

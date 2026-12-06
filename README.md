@@ -633,9 +633,30 @@ The server reads JSON-RPC 2.0 requests from stdin and writes responses to stdout
 |-----------|------|----------|-------------|
 | `pcap_file` | string | yes | Path to PCAP file |
 
+### MCP Resources & Prompts
+
+In addition to the 8 tools above, `lamprey serve` advertises and implements:
+- **Resources** (`resources/list`, `resources/read`):
+  - `lamprey://rules/default` — built-in IDS signature rules (JSON)
+  - `lamprey://config/defaults` — default `LampreyConfig` settings (JSON)
+- **Prompts** (`prompts/list`, `prompts/get`):
+  - `triage_pcap` — full incident-response PCAP triage workflow
+  - `hunt_c2_beacons` — C2 beacon, DNS tunneling/DGA/DoH, and TLS JA3/JA4 hunting workflow
+  - `audit_credentials` — cleartext credential & HTTP body secret audit workflow
+
+### Environment Variables
+
+| Variable | Used by | Description |
+|----------|---------|-------------|
+| `LAMPREY_ALLOWED_DIR` | `serve` (MCP) | Optional root directory confining MCP PCAP and rules file reads |
+| `LAMPREY_STREAM_TOKEN` | `stream` | Bearer token required on `/ws` WebSocket upgrades (alternative to `--token`) |
+| `LAMPREY_DATA_DIR` | root / `dw` / `marshald` | Default data directory for SVIDs and registry keys (default `~/.lamprey`) |
+| `DARKWARDEN_JOIN_TOKEN` | root (`--dw-url`) | Single-use join token for Darkwarden mTLS enrollment (preferred over `--dw-token`) |
+| `LAMPREY_PUBLIC_URL` | root (`--marshald-url`) | Public endpoint URL advertised when registering with Marshald |
+
 ### Smithery configuration
 
-`smithery.yaml` defines the stdio start command. The optional `outputDir` config value is passed as `LAMPREY_OUTPUT_DIR`.
+`smithery.yaml` defines the stdio start command. The optional `allowedDir` config value is passed as `LAMPREY_ALLOWED_DIR`.
 
 ```yaml
 startCommand:
@@ -643,11 +664,11 @@ startCommand:
   configSchema:
     type: object
     properties:
-      outputDir:
+      allowedDir:
         type: string
-        description: "Directory for analysis reports and output"
+        description: "Optional root directory confining MCP PCAP and rules file access"
   exampleConfig:
-    outputDir: "./lamprey-data"
+    allowedDir: "./lamprey-data"
 ```
 
 ---

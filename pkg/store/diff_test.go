@@ -40,3 +40,32 @@ func TestDiffSessions(t *testing.T) {
 		t.Errorf("unexpected deltas: packets=%d findings=%d", d.PacketDelta, d.FindingDelta)
 	}
 }
+
+func TestDiffSessionsRemovedFields(t *testing.T) {
+	base := Record{
+		Source: "a.pcap",
+		Payload: map[string]interface{}{
+			"open_ports": []interface{}{"10.0.0.1:22", "10.0.0.1:80"},
+			"ja3":        []interface{}{"oldja3"},
+			"ja4":        []interface{}{"oldja4"},
+		},
+	}
+	curr := Record{
+		Source: "b.pcap",
+		Payload: map[string]interface{}{
+			"open_ports": []interface{}{"10.0.0.1:80"},
+			"ja3":        []interface{}{},
+			"ja4":        []interface{}{},
+		},
+	}
+	d := DiffSessions(base, curr)
+	if len(d.RemovedPorts) != 1 || d.RemovedPorts[0] != "10.0.0.1:22" {
+		t.Errorf("expected RemovedPorts=[10.0.0.1:22], got %v", d.RemovedPorts)
+	}
+	if len(d.RemovedJA3) != 1 || d.RemovedJA3[0] != "oldja3" {
+		t.Errorf("expected RemovedJA3=[oldja3], got %v", d.RemovedJA3)
+	}
+	if len(d.RemovedJA4) != 1 || d.RemovedJA4[0] != "oldja4" {
+		t.Errorf("expected RemovedJA4=[oldja4], got %v", d.RemovedJA4)
+	}
+}

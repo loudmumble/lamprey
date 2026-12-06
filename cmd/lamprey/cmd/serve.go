@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,19 +23,46 @@ func init() {
 	rootCmd.AddCommand(serveCmd)
 }
 
+func hasTopLevelError(rawJSON string) bool {
+	var obj map[string]interface{}
+	if err := json.Unmarshal([]byte(rawJSON), &obj); err != nil {
+		return false
+	}
+	if errVal, ok := obj["error"]; ok && errVal != nil {
+		if s, ok := errVal.(string); ok {
+			return s != ""
+		}
+		return true
+	}
+	return false
+}
+
 // runMCPStdio implements a JSON-RPC 2.0 stdio MCP server.
-// It reads JSON-RPC requests from in and writes responses to out.
+// It reads line-delimited JSON-RPC requests from in and writes responses to out,
+// recovering gracefully from individual malformed JSON lines.
 func runMCPStdio(in io.Reader, out io.Writer) error {
-	dec := json.NewDecoder(in)
+	reader := bufio.NewReader(in)
 
 	for {
-		var request map[string]interface{}
-		if err := dec.Decode(&request); err != nil {
-			if err == io.EOF {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			if readErr == io.EOF {
 				return nil
 			}
+			if readErr != nil {
+				return readErr
+			}
+			continue
+		}
+
+		var request map[string]interface{}
+		if err := json.Unmarshal(trimmed, &request); err != nil {
 			writeError(out, nil, -32700, "Parse error")
-			return nil
+			if readErr == io.EOF {
+				return nil
+			}
+			continue
 		}
 
 		method, _ := request["method"].(string)
@@ -43,8 +72,12 @@ func runMCPStdio(in io.Reader, out io.Writer) error {
 		case "initialize":
 			writeResult(out, id, map[string]interface{}{
 				"protocolVersion": "2024-11-05",
-				"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
-				"serverInfo":      map[string]interface{}{"name": "lamprey", "version": version},
+				"capabilities": map[string]interface{}{
+					"tools":     map[string]interface{}{},
+					"resources": map[string]interface{}{},
+					"prompts":   map[string]interface{}{},
+				},
+				"serverInfo": map[string]interface{}{"name": "lamprey", "version": version},
 			})
 
 		case "tools/list":
@@ -79,9 +112,48 @@ func runMCPStdio(in io.Reader, out io.Writer) error {
 					"isError": true,
 				})
 			} else {
-				writeResult(out, id, map[string]interface{}{
+				resObj := map[string]interface{}{
 					"content": []map[string]interface{}{{"type": "text", "text": result}},
+				}
+				if hasTopLevelError(result) {
+					resObj["isError"] = true
+				}
+				writeResult(out, id, resObj)
+			}
+
+		case "resources/list":
+			writeResult(out, id, map[string]interface{}{
+				"resources": lampreymcp.ListResources(),
+			})
+
+		case "resources/read":
+			params, _ := request["params"].(map[string]interface{})
+			uri, _ := params["uri"].(string)
+			text, mime, err := lampreymcp.ReadResource(uri)
+			if err != nil {
+				writeError(out, request, -32602, err.Error())
+			} else {
+				writeResult(out, id, map[string]interface{}{
+					"contents": []map[string]interface{}{
+						{"uri": uri, "mimeType": mime, "text": text},
+					},
 				})
+			}
+
+		case "prompts/list":
+			writeResult(out, id, map[string]interface{}{
+				"prompts": lampreymcp.ListPrompts(),
+			})
+
+		case "prompts/get":
+			params, _ := request["params"].(map[string]interface{})
+			promptName, _ := params["name"].(string)
+			promptArgs, _ := params["arguments"].(map[string]interface{})
+			promptRes, err := lampreymcp.GetPrompt(promptName, promptArgs)
+			if err != nil {
+				writeError(out, request, -32602, err.Error())
+			} else {
+				writeResult(out, id, promptRes)
 			}
 
 		case "notifications/initialized":
@@ -90,9 +162,16 @@ func runMCPStdio(in io.Reader, out io.Writer) error {
 		default:
 			if !hasID {
 				// JSON-RPC 2.0: do not reply to unknown notifications.
+				if readErr == io.EOF {
+					return nil
+				}
 				continue
 			}
 			writeError(out, request, -32601, fmt.Sprintf("Method not found: %s", method))
+		}
+
+		if readErr == io.EOF {
+			return nil
 		}
 	}
 }

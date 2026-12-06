@@ -23,11 +23,18 @@ var historyListCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		w := cmd.OutOrStdout()
-		recs, err := store.Open(args[0]).Load()
+		fmtLower := strings.ToLower(strings.TrimSpace(historyFormat))
+		if fmtLower != "table" && fmtLower != "json" {
+			return fmt.Errorf("invalid --format %q (use table or json)", historyFormat)
+		}
+		recs, err := store.Open(args[0]).FilterByKind("analysis")
 		if err != nil {
 			return err
 		}
-		if strings.EqualFold(historyFormat, "json") {
+		if fmtLower == "json" {
+			if recs == nil {
+				recs = []store.Record{}
+			}
 			enc := json.NewEncoder(w)
 			enc.SetIndent("", "  ")
 			return enc.Encode(recs)
@@ -51,12 +58,12 @@ var historyDiffCmd = &cobra.Command{
 	Args:  cobra.RangeArgs(1, 3),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		w := cmd.OutOrStdout()
-		recs, err := store.Open(args[0]).Load()
+		recs, err := store.Open(args[0]).FilterByKind("analysis")
 		if err != nil {
 			return err
 		}
 		if len(recs) < 2 {
-			return fmt.Errorf("need at least 2 saved sessions to diff (found %d)", len(recs))
+			return fmt.Errorf("need at least 2 saved analysis sessions to diff (found %d)", len(recs))
 		}
 		baseIdx := len(recs) - 2
 		currIdx := len(recs) - 1
@@ -71,6 +78,9 @@ var historyDiffCmd = &cobra.Command{
 			if err != nil || currIdx < 0 || currIdx >= len(recs) {
 				return fmt.Errorf("invalid current index %q (valid: 0..%d)", args[2], len(recs)-1)
 			}
+		}
+		if baseIdx == currIdx {
+			return fmt.Errorf("base index and current index must differ (both are %d)", baseIdx)
 		}
 
 		diff := store.DiffSessions(recs[baseIdx], recs[currIdx])

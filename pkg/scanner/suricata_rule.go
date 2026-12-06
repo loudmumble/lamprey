@@ -79,13 +79,16 @@ func ParseSuricataRuleFull(line string) (Rule, bool, error) {
 			if err != nil {
 				return Rule{}, false, fmt.Errorf("invalid pcre %s: %w", val, err)
 			}
-			rule.PCRE = re
+			if rule.PCRE == nil {
+				rule.PCRE = re
+			}
+			rule.PCREs = append(rule.PCREs, re)
 		case "flowbits":
 			applyFlowbits(&rule, val)
 		}
 	}
 
-	if len(rule.Contents) == 0 && rule.PCRE == nil && len(rule.FlowbitsIsset) == 0 {
+	if len(rule.Contents) == 0 && rule.PCRE == nil && len(rule.PCREs) == 0 && len(rule.FlowbitsIsset) == 0 && len(rule.FlowbitsIsNotSet) == 0 {
 		return Rule{}, false, nil
 	}
 	if rule.Name == "" {

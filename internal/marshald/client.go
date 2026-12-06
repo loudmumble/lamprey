@@ -10,22 +10,31 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 // Client handles registration with the Marshald agent marketplace.
 type Client struct {
-	marshaldURL   string
-	dataDir    string
-	listenAddr string
-	httpClient *http.Client
+	marshaldURL string
+	dataDir     string
+	listenAddr  string
+	httpClient  *http.Client
 }
 
-// NewClient creates a new Marshald client. Returns nil if marshaldURL is empty.
+// NewClient creates a new Marshald client. Returns nil if marshaldURL is empty
+// or not a valid http/https URL.
 func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
+	marshaldURL = strings.TrimRight(strings.TrimSpace(marshaldURL), "/")
 	if marshaldURL == "" {
+		return nil
+	}
+	u, err := url.Parse(marshaldURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		slog.Warn("marshald: invalid registry URL", "url", marshaldURL)
 		return nil
 	}
 	return &Client{
@@ -125,7 +134,7 @@ func (c *Client) isRegistered() bool {
 
 	// Read at most 1MB to avoid unbounded memory
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
+	if err != nil || resp.StatusCode != http.StatusOK {
 		return false
 	}
 

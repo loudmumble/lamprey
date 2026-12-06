@@ -362,15 +362,23 @@ Previously-deferred items, now built in pure Go (no CGO), each tested:
    TLS 1.3 and 1.2 AES-GCM application data from an NSS key-log (SSLKEYLOGFILE)
    using stdlib `crypto/hkdf`+`crypto/cipher`. Verified by round-trip tests
    against the real `crypto/tls` stack and end-to-end on a generated pcap.
-3. **Suricata/Snort rule parity** (`pkg/scanner` rule engine): multiple contents
-   with offset/depth/distance/within/nocase, PCRE, and stateful flowbits;
-   `lamprey scan --suricata`.
+3. **Suricata/Snort rule parity** (`pkg/scanner` rule engine): L3/L4 headers,
+   multiple contents with negation/offset/depth/distance/within/nocase, multiple
+   PCREs, and stateful flowbits; `lamprey scan --suricata`, `rules --suricata`,
+   `sniff --suricata`, and `monitor --suricata`.
 4. **ML anomaly detection** (`pkg/mlanomaly`): a pure-Go Isolation Forest scoring
    per-flow feature vectors; `analyze --ml`.
 5. **In-kernel BPF capture** (`pkg/filter.CompileBPF` + `capture.StartLiveCaptureCtxBPF`):
    compiles common filters to classic BPF and attaches them to the AF_PACKET
    socket (SO_ATTACH_FILTER) — high-performance kernel-side filtering, no libpcap,
    no CGO; verified with the BPF userspace VM. `lamprey sniff` uses it automatically.
+6. **Production Hardening & Parity (v0.5.0-RC)**: async deduplicated alert pipeline,
+   C2 beacon detector, windowed live TCP reassembly, rotating PCAP ring buffer,
+   JA3/JA4 IOC matching, expanded IEEE OUI table, QUIC v1/v2/VersionNegotiation
+   detection, DoH heuristics, chunked streaming `analyze`, WebSocket Bearer auth +
+   TLS `wss://` + replay-on-connect + live alerts, `lamprey history list|diff`,
+   MCP v2 parity + `resources/*` + `prompts/*` + `isError`, full Wails GUI v2
+   parity & rule manager, and full test coverage across all 31 packages + GUI.
 
 > Scope note: the project owner sets scope. The table below records only the
 > genuine mechanical constraint that remains (cgo-requiring libpcap), which is

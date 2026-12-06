@@ -15,8 +15,16 @@ import (
 	"github.com/loudmumble/lamprey/pkg/config"
 	"github.com/loudmumble/lamprey/pkg/detector"
 	"github.com/loudmumble/lamprey/pkg/dissector"
+	"github.com/loudmumble/lamprey/pkg/dns"
+	"github.com/loudmumble/lamprey/pkg/fingerprint"
+	"github.com/loudmumble/lamprey/pkg/flow"
+	"github.com/loudmumble/lamprey/pkg/httpx"
+	"github.com/loudmumble/lamprey/pkg/oui"
+	"github.com/loudmumble/lamprey/pkg/reassembly"
 	"github.com/loudmumble/lamprey/pkg/reporter"
+	"github.com/loudmumble/lamprey/pkg/scanner"
 	"github.com/loudmumble/lamprey/pkg/target"
+	"github.com/loudmumble/lamprey/pkg/tls"
 )
 
 // MaxInputFileBytes caps PCAP/rule files read by MCP tools to prevent OOM DoS.
@@ -190,15 +198,14 @@ func loadPackets(pcapPath string) ([]*capture.ParsedPacket, error) {
 	return packets, nil
 }
 
+type mapSummaryItem struct{ m map[string]interface{} }
+
+func (s mapSummaryItem) Summary() map[string]interface{} { return s.m }
+
 func runAnalyze(arguments map[string]interface{}) (string, error) {
 	pcapPath, _ := arguments["pcap_file"].(string)
 	if pcapPath == "" {
 		return toJSON(map[string]interface{}{"error": "pcap_file is required"})
-	}
-
-	packets, err := loadPackets(pcapPath)
-	if err != nil {
-		return toJSON(map[string]interface{}{"error": err.Error()})
 	}
 
 	fmtStr, _ := arguments["format"].(string)
@@ -206,49 +213,277 @@ func runAnalyze(arguments map[string]interface{}) (string, error) {
 		fmtStr = "json"
 	}
 	outputFmt := config.OutputFormat(fmtStr)
+	if !outputFmt.IsValid() {
+		return toJSON(map[string]interface{}{"error": fmt.Sprintf("invalid format %q (use json, table, csv, yaml, sarif, html)", fmtStr)})
+	}
+
+	packets, err := loadPackets(pcapPath)
+	if err != nil {
+		return toJSON(map[string]interface{}{"error": err.Error()})
+	}
 
 	// Protocol dissection
 	diss := dissector.NewProtocolDissector(true)
 	dissResults := diss.DissectMany(packets)
 	dissections := make([]map[string]interface{}, len(dissResults))
+	protoCounts := map[string]int{}
 	for i, d := range dissResults {
-		dissections[i] = d.Summary()
+		s := d.Summary()
+		dissections[i] = s
+		if proto, ok := s["protocol"].(string); ok && proto != "" {
+			protoCounts[proto]++
+		}
 	}
 
-	// Credential detection
-	var credFindings []*detector.CredentialFinding
-	if doCreds, ok := arguments["credentials"].(bool); !ok || doCreds {
-		det := detector.NewCredentialDetector(true)
-		credFindings = det.ScanMany(packets)
+	// TCP stream reassembly
+	re := reassembly.New()
+	re.AddMany(packets)
+	streams := re.Streams()
+
+	// Credential detection (reassembled TCP + non-TCP + decoded HTTP)
+	doCreds, okCreds := arguments["credentials"].(bool)
+	if !okCreds {
+		doCreds = true
+	}
+	var credItems []reporter.SummaryItem
+	var det *detector.CredentialDetector
+	if doCreds {
+		det = detector.NewCredentialDetector(true)
+		for _, s := range streams {
+			for _, f := range det.ScanPayload(s.Data) {
+				f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+				f.SrcPort, f.DstPort = s.SrcPort, s.DstPort
+				credItems = append(credItems, f)
+			}
+		}
+		for _, p := range packets {
+			if p.TCP != nil {
+				continue
+			}
+			for _, f := range det.ScanPacket(p) {
+				credItems = append(credItems, f)
+			}
+		}
 	}
 
-	// Anomaly detection
-	var anomalyFindings []*anomaly.Anomaly
+	// Anomaly detection (statistical + ARP/ICMP/beacon)
+	var anomalyItems []reporter.SummaryItem
 	if doAnomalies, ok := arguments["anomalies"].(bool); !ok || doAnomalies {
 		ad := anomaly.NewAnomalyDetector(2.0)
-		anomalyFindings = ad.AnalyzeMany(packets)
+		for _, a := range ad.AnalyzeMany(packets) {
+			anomalyItems = append(anomalyItems, a)
+		}
+	}
+
+	// DNS threats + DoH
+	dnsDet := dns.NewDetector()
+	var dnsItems []reporter.SummaryItem
+	seenDoH := map[string]bool{}
+	addDoH := func(f *dns.Finding) {
+		key := string(f.Type) + "|" + f.Domain
+		if !seenDoH[key] {
+			seenDoH[key] = true
+			dnsItems = append(dnsItems, f)
+		}
+	}
+
+	// TLS handshakes + certificates
+	var tlsItems []reporter.SummaryItem
+	var tlsCertItems []reporter.SummaryItem
+	seenTLS := map[string]bool{}
+	addTLS := func(ch *tls.ClientHello, src, dst string, dstPort int) {
+		ja3 := ch.JA3()
+		key := src + "|" + dst + "|" + ja3
+		if seenTLS[key] {
+			return
+		}
+		seenTLS[key] = true
+		tlsItems = append(tlsItems, mapSummaryItem{map[string]interface{}{
+			"src_ip": src, "dst_ip": dst, "sni": ch.SNI,
+			"ja3": ja3, "ja4": ch.JA4(),
+			"version": tlsVersionName(ch), "alpn": strings.Join(ch.ALPN, ","),
+		}})
+		if f, ok := dns.CheckDoH(dst, dstPort, ch.SNI); ok {
+			addDoH(f)
+		}
+	}
+	for _, s := range streams {
+		if tls.IsHandshake(s.Data) {
+			if ch, err := tls.ParseClientHello(s.Data); err == nil {
+				addTLS(ch, s.SrcIP, s.DstIP, s.DstPort)
+			}
+			if ci, err := tls.ParseCertificate(s.Data); err == nil {
+				tlsCertItems = append(tlsCertItems, mapSummaryItem{map[string]interface{}{
+					"src_ip": s.SrcIP, "dst_ip": s.DstIP,
+					"subject": ci.Subject, "issuer": ci.Issuer,
+					"expired": ci.Expired, "self_signed": ci.SelfSigned,
+					"key_bits": ci.PublicKeyBits, "warnings": strings.Join(ci.Warnings, "; "),
+				}})
+			}
+		}
+	}
+
+	// IDS signatures (default rules) + HTTP transactions & decoded body scanning
+	sc := scanner.NewScanner().WithDefaults()
+	var idsItems []reporter.SummaryItem
+	for _, s := range streams {
+		for _, f := range sc.ScanPayload(s.Data) {
+			f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+			ff := f
+			idsItems = append(idsItems, &ff)
+		}
+	}
+	var httpItems []reporter.SummaryItem
+	for _, s := range streams {
+		for _, m := range httpx.Parse(s.Data) {
+			httpItems = append(httpItems, mapSummaryItem{m.Summary(s.SrcIP, s.DstIP)})
+			if !m.Decoded || len(m.Body) == 0 {
+				continue
+			}
+			if det != nil {
+				for _, f := range det.ScanPayload(m.Body) {
+					f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+					credItems = append(credItems, f)
+				}
+			}
+			for _, f := range sc.ScanPayload(m.Body) {
+				f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+				ff := f
+				idsItems = append(idsItems, &ff)
+			}
+		}
+	}
+
+	// Per-packet DNS, TLS fallback, non-TCP IDS, enrichment, rollups
+	type enrichAcc struct {
+		mac string
+		fp  *fingerprint.Result
+	}
+	enrichByIP := map[string]*enrichAcc{}
+	var enrichOrder []string
+	talkerBytes := map[string]int{}
+	portCounts := map[int]int{}
+	for _, p := range packets {
+		if p.IP != nil {
+			ea, ok := enrichByIP[p.IP.SrcIP]
+			if !ok {
+				ea = &enrichAcc{}
+				enrichByIP[p.IP.SrcIP] = ea
+				enrichOrder = append(enrichOrder, p.IP.SrcIP)
+			}
+			if p.Ethernet != nil && ea.mac == "" {
+				ea.mac = p.Ethernet.SrcMAC
+			}
+			if p.TCP != nil && ea.fp == nil {
+				if fp := fingerprint.FromSYN(p.TCP, p.IP.TTL); fp != nil {
+					ea.fp = fp
+				}
+			}
+			talkerBytes[p.IP.SrcIP] += len(p.RawData)
+		}
+		sp, dp, hasPorts := p.L4Ports()
+		if hasPorts {
+			if dp > 0 {
+				portCounts[dp]++
+			}
+			if dp == 443 && p.IP != nil {
+				if f, ok := dns.CheckDoH(p.IP.DstIP, dp, ""); ok {
+					addDoH(f)
+				}
+			}
+			if (sp == 53 || dp == 53) && len(p.Payload) > 0 {
+				payload := p.Payload
+				if p.TCP != nil && len(payload) > 2 {
+					payload = payload[2:]
+				}
+				if msg, err := dns.Parse(payload); err == nil {
+					for _, f := range dnsDet.Inspect(msg) {
+						dnsItems = append(dnsItems, f)
+					}
+				}
+			}
+		}
+		if len(p.Payload) > 0 && tls.IsHandshake(p.Payload) && p.IP != nil {
+			if ch, err := tls.ParseClientHello(p.Payload); err == nil {
+				addTLS(ch, p.IP.SrcIP, p.IP.DstIP, dp)
+			}
+		}
+		if p.TCP == nil && len(p.Payload) > 0 {
+			for _, f := range sc.ScanPayload(p.Payload) {
+				if p.IP != nil {
+					f.SrcIP, f.DstIP = p.IP.SrcIP, p.IP.DstIP
+				}
+				ff := f
+				idsItems = append(idsItems, &ff)
+			}
+		}
+	}
+
+	// Bidirectional flows
+	tr := flow.NewTracker()
+	tr.AddMany(packets)
+	var flowItems []reporter.SummaryItem
+	for _, f := range tr.Flows() {
+		flowItems = append(flowItems, f)
+	}
+
+	// Host enrichment
+	var enrichItems []reporter.SummaryItem
+	for _, ip := range enrichOrder {
+		a := enrichByIP[ip]
+		vendor := ""
+		if a.mac != "" {
+			vendor = oui.Describe(a.mac)
+		}
+		osStr := ""
+		if a.fp != nil {
+			osStr = a.fp.OS
+		}
+		enrichItems = append(enrichItems, mapSummaryItem{map[string]interface{}{
+			"ip": ip, "mac": a.mac, "vendor": vendor, "os": osStr,
+		}})
+	}
+
+	// Top-5 talkers / protocols rollups
+	var rollupItems []reporter.SummaryItem
+	type skv struct {
+		k string
+		v int
+	}
+	topStr := func(m map[string]int) []skv {
+		s := make([]skv, 0, len(m))
+		for k, v := range m {
+			s = append(s, skv{k, v})
+		}
+		sort.Slice(s, func(i, j int) bool {
+			if s[i].v != s[j].v {
+				return s[i].v > s[j].v
+			}
+			return s[i].k < s[j].k
+		})
+		if len(s) > 5 {
+			s = s[:5]
+		}
+		return s
+	}
+	for _, kv := range topStr(talkerBytes) {
+		rollupItems = append(rollupItems, mapSummaryItem{map[string]interface{}{"metric": "top_talker", "key": kv.k, "value": kv.v}})
+	}
+	for _, kv := range topStr(protoCounts) {
+		rollupItems = append(rollupItems, mapSummaryItem{map[string]interface{}{"metric": "top_protocol", "key": kv.k, "value": kv.v}})
 	}
 
 	// Target identification
 	ti := target.NewTargetIdentifier()
 	ti.ProcessMany(packets)
 	hosts := ti.GetAllHosts()
-
-	// Build report
-	rep := reporter.NewTrafficReporter(outputFmt)
-	var credItems []reporter.SummaryItem
-	for _, c := range credFindings {
-		credItems = append(credItems, c)
-	}
-	var anomalyItems []reporter.SummaryItem
-	for _, a := range anomalyFindings {
-		anomalyItems = append(anomalyItems, a)
-	}
 	var hostItems []reporter.SummaryItem
 	for _, h := range hosts {
 		hostItems = append(hostItems, h)
 	}
 
+	// Build report
+	rep := reporter.NewTrafficReporter(outputFmt)
 	duration := 0.0
 	if len(packets) > 1 {
 		duration = packets[len(packets)-1].Timestamp - packets[0].Timestamp
@@ -258,20 +493,33 @@ func runAnalyze(arguments map[string]interface{}) (string, error) {
 		Dissections: dissections,
 		Credentials: credItems,
 		Anomalies:   anomalyItems,
+		DNSThreats:  dnsItems,
+		TLSInfo:     tlsItems,
+		TLSCerts:    tlsCertItems,
+		Signatures:  idsItems,
+		HTTPTxns:    httpItems,
+		Flows:       flowItems,
+		Enrichment:  enrichItems,
+		Rollups:     rollupItems,
 		Hosts:       hostItems,
 		PacketCount: len(packets),
 		Duration:    duration,
 	})
 
 	return toJSON(map[string]interface{}{
-		"status":            "completed",
-		"packet_count":      len(packets),
-		"duration_seconds":  duration,
-		"protocols_found":   len(dissResults),
-		"credentials_found": len(credFindings),
-		"anomalies_found":   len(anomalyFindings),
-		"hosts_discovered":  len(hosts),
-		"report":            rep.Render(report),
+		"status":                  "completed",
+		"packet_count":            len(packets),
+		"duration_seconds":        duration,
+		"protocols_found":         len(dissResults),
+		"credentials_found":       len(credItems),
+		"anomalies_found":         len(anomalyItems),
+		"dns_threats_found":       len(dnsItems),
+		"tls_handshakes_found":    len(tlsItems),
+		"ids_matches_found":       len(idsItems),
+		"http_transactions_found": len(httpItems),
+		"flows_found":             len(flowItems),
+		"hosts_discovered":        len(hosts),
+		"report":                  rep.Render(report),
 	})
 }
 
@@ -326,11 +574,15 @@ func runHosts(arguments map[string]interface{}) (string, error) {
 
 	hostData := make([]map[string]interface{}, len(allHosts))
 	for i, h := range allHosts {
-		ports := make([]string, 0)
+		portNums := make([]int, 0, len(h.Services))
 		for p := range h.Services {
-			ports = append(ports, fmt.Sprintf("%d", p))
+			portNums = append(portNums, p)
 		}
-		sort.Strings(ports)
+		sort.Ints(portNums)
+		ports := make([]string, len(portNums))
+		for j, p := range portNums {
+			ports[j] = fmt.Sprintf("%d", p)
+		}
 		hostData[i] = map[string]interface{}{
 			"ip":            h.IP,
 			"os_hints":      h.OSHints,
