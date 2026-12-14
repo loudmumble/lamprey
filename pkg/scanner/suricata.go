@@ -99,6 +99,14 @@ func ParseSuricataRule(line string) (Signature, bool, error) {
 	if cm == nil {
 		return Signature{}, false, nil // no content keyword — skip
 	}
+	// Gate before decoding content: a content form the decoder rejects must
+	// not abort loading for a rule that is skipped anyway.
+	toks := tokenizeOptions(body)
+	for _, tok := range toks {
+		if tok.key == "flowbits" && flowbitsGatesAlert(tok.val) {
+			return Signature{}, false, nil
+		}
+	}
 	pat, err := parseSuricataContent(cm[1])
 	if err != nil {
 		return Signature{}, false, err
@@ -109,14 +117,10 @@ func ParseSuricataRule(line string) (Signature, bool, error) {
 
 	sig := Signature{Pattern: pat, Severity: "medium"}
 	// Check option tokens so "nocase" inside msg:"..." does not false-trigger.
-	for _, tok := range tokenizeOptions(body) {
-		switch tok.key {
-		case "nocase":
+	for _, tok := range toks {
+		if tok.key == "nocase" {
 			sig.Nocase = true
-		case "flowbits":
-			if flowbitsGatesAlert(tok.val) {
-				return Signature{}, false, nil
-			}
+			break
 		}
 	}
 	if m := msgRe.FindStringSubmatch(body); m != nil {

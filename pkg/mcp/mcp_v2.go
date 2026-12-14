@@ -84,6 +84,20 @@ func runDNS(arguments map[string]interface{}) (string, error) {
 			findings = append(findings, f.Summary())
 		}
 	}
+	// ClientHellos spanning several TCP segments only parse on the reassembled
+	// stream; check their SNI for DoH resolvers too.
+	re := reassembly.New()
+	re.AddMany(packets)
+	for _, s := range re.Streams() {
+		if !tls.IsHandshake(s.Data) {
+			continue
+		}
+		if ch, err := tls.ParseClientHello(s.Data); err == nil {
+			if f, matched := dns.CheckDoH(s.DstIP, s.DstPort, ch.SNI); matched {
+				addDoH(f)
+			}
+		}
+	}
 	return toJSON(map[string]interface{}{"status": "completed", "findings": findings, "total": len(findings)})
 }
 
