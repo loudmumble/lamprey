@@ -39,7 +39,7 @@ build tag so the default binary stays dependency-light:
 make build-local    # Build for current platform → build/lamprey
 make build-syscalld # Optional: Linux build with process attribution (-tags syscalld)
 make build          # Cross-compile (linux/amd64, darwin/amd64, windows/amd64)
-make test           # Run all tests (310 tests)
+make test           # Run all tests (394 tests)
 make test-short     # Short output test run
 ./install.sh        # Auto-detect OS, build only
 ./install.sh --install  # Build + copy to /usr/local/bin/
@@ -97,7 +97,6 @@ pkg/
 gui/                Wails desktop GUI (full v2 PCAP analysis, live sniffing, IDS rule manager, report export)
 main.go             Entry point
 smithery.yaml       MCP server config
-test.pcap           Test PCAP fixture
 ```
 
 ## CLI Reference
@@ -115,8 +114,8 @@ lamprey serve                              # MCP server (stdio transport)
 `lamprey_analyze`, `lamprey_credentials`, `lamprey_hosts`, `lamprey_report`, `lamprey_dns`, `lamprey_tls`, `lamprey_scan`, `lamprey_flows` — all require `pcap_file` (`lamprey_scan` also accepts `rules_file`).
 
 ## Hard Rules
-- GitLab only — no GitHub
+- GitHub only (github.com/loudmumble/lamprey)
 - No libpcap dependency in PCAP analysis path — pure-Go parser only
-- All tests must stay green (310 and growing) — `make test` before committing
+- All tests must stay green (394 and growing) — `make test` before committing
 - `CGO_ENABLED=0` for all builds
 - WebSocket server binds to `127.0.0.1` by default — non-localhost requires explicit `--host` flag

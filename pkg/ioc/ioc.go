@@ -32,6 +32,7 @@ type Match struct {
 // Summary implements the reporter SummaryItem interface.
 func (m Match) Summary() map[string]interface{} {
 	return map[string]interface{}{
+		"severity":  "high",
 		"indicator": m.Indicator,
 		"type":      string(m.Type),
 		"source":    m.Source,

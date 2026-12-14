@@ -273,13 +273,23 @@ type Finding struct {
 // SummaryItem interface).
 func (f *Finding) Summary() map[string]interface{} {
 	return map[string]interface{}{
-		"type":    string(f.Type),
-		"domain":  f.Domain,
-		"qtype":   f.QType,
-		"score":   f.Score,
-		"entropy": f.Entropy,
-		"reason":  f.Reason,
+		"type":     string(f.Type),
+		"severity": f.Severity(),
+		"domain":   f.Domain,
+		"qtype":    f.QType,
+		"score":    f.Score,
+		"entropy":  f.Entropy,
+		"reason":   f.Reason,
 	}
+}
+
+// Severity returns the finding severity: tunneling and DGA are high-signal
+// threats; DNS-over-HTTPS use is policy-relevant but often benign.
+func (f *Finding) Severity() string {
+	if f.Type == FindingDoH {
+		return "medium"
+	}
+	return "high"
 }
 
 // Detector applies tunneling/DGA heuristics. Thresholds are exported for tuning.
@@ -288,8 +298,8 @@ type Detector struct {
 	MaxNameLen  int // total qname length above which tunneling is suspected
 	MaxLabelLen int // single-label length above which tunneling is suspected
 	// DGA thresholds.
-	DGAMinLen     int     // minimum SLD label length to consider
-	DGAEntropy    float64 // entropy (bits/char) above which DGA is suspected
+	DGAMinLen  int     // minimum SLD label length to consider
+	DGAEntropy float64 // entropy (bits/char) above which DGA is suspected
 }
 
 // NewDetector returns a Detector with sensible defaults derived from common

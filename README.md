@@ -21,7 +21,7 @@ Real-time network traffic analysis and Intrusion Detection System (IDS). Lamprey
 - **Advanced IDS rules** -- Suricata/Snort multi-content (offset/depth/distance/within), PCRE, and stateful flowbits (`scan --suricata`).
 - **ML anomaly detection** -- unsupervised Isolation Forest scoring per-flow features (`analyze --ml`).
 - **Kernel-side BPF filtering** -- common `sniff` filters compile to classic BPF attached in-kernel (SO_ATTACH_FILTER), no libpcap.
-- **Host process attribution** -- `lamprey monitor` annotates flows with the owning process (PID/comm/UID) via the optional, build-tagged [syscalld](https://git.example.com/loudmumble/syscalld) integration (NDR + endpoint).
+- **Host process attribution** -- `lamprey monitor` annotates flows with the owning process (PID/comm/UID) via the optional, build-tagged `syscalld` integration (NDR + endpoint).
 - **Credential detection v2** -- passwords, API keys, private keys, JWTs, NTLM, and provider tokens (GitHub/Slack/Google/Stripe) with validators and entropy gating.
 - **Premium Wails GUI** -- Glassmorphism dashboard with real-time packet visualization and security alerts.
 - **PCAP & PCAPNG analysis** -- load and parse both classic `.pcap` (little/big-endian, microsecond and nanosecond) and `.pcapng` files with a pure-Go parser. Streaming loader keeps memory bounded on large captures.
@@ -156,10 +156,12 @@ lamprey analyze [OPTIONS] PCAP_FILE
 | `--threshold float` | `2.0` | Anomaly detection standard-deviation threshold |
 | `--config string` | – | YAML config file seeding defaults for unset flags |
 | `-o, --output string` | – | Write the report to a file instead of stdout |
-| `--fail-on string` | – | Exit non-zero if any finding is ≥ this severity (`info`/`low`/`medium`/`high`/`critical`) |
+| `--fail-on string` | – | Exit non-zero if any finding is ≥ this severity (`info`/`low`/`medium`/`high`/`critical`). Every finding section carries a severity: anomalies map score ≥0.8 → high, ≥0.5 → medium, else low (new-connection events are `info`); DNS tunneling/DGA → high, DoH → medium; IOC matches → high |
 | `--alert-file string` | – | Append findings as alerts to a file |
 | `--alert-format string` | `jsonl` | Alert format: `jsonl`, `cef`, `leef`, `syslog` |
 | `--alert-webhook string` | – | POST findings as JSON to this webhook URL |
+| `--alert-dedup duration` | `0` | Suppress duplicate alerts within this window (`0` = disable) |
+| `--ml` | `false` | Score flows with an Isolation Forest (ML anomaly detection) |
 | `--carve string` | – | Extract HTTP artifacts into this directory (opt-in) |
 | `--save string` | – | Append a session record to a JSONL store |
 
@@ -247,7 +249,7 @@ Discover and profile all hosts observed in a PCAP. Prints IP, OS guess, open por
 lamprey hosts PCAP_FILE
 ```
 
-No additional options. OS hints are derived from IP TTL values:
+No additional options. A port is listed as open only when the capture shows the host acting as a server on it: it answered a TCP SYN with SYN-ACK, or it exchanged traffic from a non-ephemeral port (below 32768) with a peer using an ephemeral one. Unanswered SYNs, RSTs, and client source ports are not reported as open. OS hints are derived from IP TTL values:
 
 | TTL range | OS guess |
 |-----------|----------|
@@ -294,6 +296,8 @@ lamprey sniff [OPTIONS] [INTERFACE]
 | `--duration duration` | `0` | Stop after this duration, e.g. `30s` |
 | `--quiet` | `false` | Suppress per-packet output |
 | `--rules string` | – | Additional IDS rules file for the live engine |
+| `--suricata string` | – | Advanced Suricata rules file (headers, multi-content, PCRE, flowbits) |
+| `--ioc string` | – | Local IOC feed (IPs/domains/JA3/JA4) to match live |
 | `--alert-file string` | – | Append live findings as alerts to a file |
 | `--alert-format string` | `jsonl` | Alert format: `jsonl`, `cef`, `leef`, `syslog` |
 | `--alert-webhook string` | – | POST live findings as JSON to this webhook URL |
@@ -324,7 +328,13 @@ lamprey rules list myrules.rules      # built-ins + a Suricata-subset file
 ```
 
 `scan --suricata file.rules` runs the **advanced** rule engine (multiple contents with
-`offset`/`depth`/`distance`/`within`/`nocase`, `pcre`, and stateful `flowbits`).
+`offset`/`depth`/`distance`/`within`/`nocase`, `pcre`, and stateful `flowbits`, shared by
+both directions of a flow as in Suricata).
+
+A `.rules` file passed to `--rules` uses the fast **subset**: the first `content` (with
+`nocase`/`offset`/`depth`), `msg`, `sid`, and `priority`; headers, `pcre`, and extra contents are
+ignored, and rules gated by `flowbits` (`noalert`/`isset`/`isnotset`) are skipped. Use
+`--suricata` when those semantics matter.
 
 ---
 
@@ -375,7 +385,7 @@ lamprey tls-decrypt capture.pcap --keylog keys.log
 ### `lamprey monitor`
 
 Live network detection with **host process attribution** — fuses Lamprey's
-wire-level analysis with the [syscalld](https://git.example.com/loudmumble/syscalld)
+wire-level analysis with the `syscalld`
 kernel sensor library so each flow is annotated with the owning process
 (PID/comm/UID). NDR + endpoint context in one stream.
 
@@ -420,6 +430,7 @@ lamprey stream [OPTIONS]
 | `--pcap string` | – | Replay a PCAP file as analysis events |
 | `--iface string` | – | Live-capture an interface and stream events (Linux) |
 | `--token string` | – | Bearer token required on `/ws` connections (or `LAMPREY_STREAM_TOKEN` env var) |
+| `--allow-origin strings` | – | Extra browser `Origin`s allowed to connect (loopback origins and non-browser clients without an `Origin` header are always allowed) |
 | `--tls-cert string` | – | TLS certificate PEM file (enables `wss://`) |
 | `--tls-key string` | – | TLS private key PEM file (enables `wss://`) |
 
@@ -575,7 +586,7 @@ Lamprey can run as an MCP server, making its analysis tools available to AI agen
 lamprey serve
 ```
 
-The server reads JSON-RPC 2.0 requests from stdin and writes responses to stdout. Supported methods: `initialize`, `tools/list`, `tools/call`, `notifications/initialized`.
+The server reads JSON-RPC 2.0 requests from stdin and writes responses to stdout. Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`, `notifications/initialized`.
 
 ### MCP tools
 
@@ -699,7 +710,7 @@ make test
 go test ./... -v -count=1
 ```
 
-267 tests (plus a separate GUI module suite) cover all packages: config, capture (PCAP/PCAPNG parsing, IPv4/IPv6/TCP/UDP, streaming loader, writer), TCP reassembly, dissection, credential detection, DNS, TLS/JA3/JA4, the Aho-Corasick scanner, packet filter, flows, OUI, fingerprinting, GeoIP, IOC, alerts, carving, store, the concurrent pipeline, reporting, the WebSocket server, MCP tools, and CLI commands.
+394 tests (plus a separate GUI module suite, which needs the frontend built first: `cd gui/frontend && npm ci && npm run build`) cover all packages: config, capture (PCAP/PCAPNG parsing, IPv4/IPv6/TCP/UDP, streaming loader, writer), TCP reassembly, dissection, credential detection, DNS, TLS/JA3/JA4, the Aho-Corasick scanner, packet filter, flows, OUI, fingerprinting, GeoIP, IOC, alerts, carving, store, the concurrent pipeline, reporting, the WebSocket server, MCP tools, and CLI commands.
 
 ```bash
 # Short output

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 
@@ -52,10 +53,20 @@ func ListResources() []ResourceDef {
 func ReadResource(uri string) (string, string, error) {
 	switch uri {
 	case "lamprey://rules/default":
-		sc := scanner.NewScanner().WithDefaults()
+		sigs := scanner.DefaultSignatures()
+		out := make([]map[string]interface{}, 0, len(sigs))
+		for _, sig := range sigs {
+			out = append(out, map[string]interface{}{
+				"name":        sig.Name,
+				"description": sig.Description,
+				"severity":    sig.Severity,
+				"nocase":      sig.Nocase,
+				"pattern_hex": hex.EncodeToString(sig.Pattern),
+			})
+		}
 		b, err := json.MarshalIndent(map[string]interface{}{
-			"count":      sc.Count(),
-			"signatures": sc.Signatures,
+			"count":      len(out),
+			"signatures": out,
 		}, "", "  ")
 		if err != nil {
 			return "", "", err

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -170,9 +171,11 @@ func (s *StreamServer) checkOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	if strings.EqualFold(u.Host, r.Host) {
-		return true
-	}
+	// Only loopback page origins (or the explicit allowlist above) may connect
+	// from a browser. Origin == Host is deliberately NOT trusted: under DNS
+	// rebinding an attacker's page has Origin http://evil.example:8765 and the
+	// browser sends Host: evil.example:8765, so that check would admit a
+	// cross-site WebSocket hijack of a localhost-bound server.
 	host := u.Hostname()
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
@@ -409,7 +412,7 @@ func (s *StreamServer) Start() map[string]interface{} {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.wsHandler)
 
-	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
+	addr := net.JoinHostPort(s.Host, strconv.Itoa(s.Port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Printf("StreamServer bind error on %s: %v", addr, err)

@@ -13,7 +13,10 @@ import (
 //   - `nocase`, `offset`, `depth`, `msg`, `sid`, and `priority` are honored.
 // Rules using pcre, byte_test, multiple contents with relative modifiers, etc.,
 // are parsed for their first content only. Unsupported constructs never error —
-// they are simply not applied.
+// they are simply not applied. Rules whose meaning depends on flowbits state
+// (flowbits:noalert / isset / isnotset) are skipped entirely: matching them on
+// their first content alone would raise alerts the rule author explicitly
+// suppressed or gated. Use the advanced engine (`--suricata`) for those.
 
 var (
 	suricataOptionsRe = regexp.MustCompile(`\((.*)\)\s*$`)
@@ -107,9 +110,13 @@ func ParseSuricataRule(line string) (Signature, bool, error) {
 	sig := Signature{Pattern: pat, Severity: "medium"}
 	// Check option tokens so "nocase" inside msg:"..." does not false-trigger.
 	for _, tok := range tokenizeOptions(body) {
-		if tok.key == "nocase" {
+		switch tok.key {
+		case "nocase":
 			sig.Nocase = true
-			break
+		case "flowbits":
+			if flowbitsGatesAlert(tok.val) {
+				return Signature{}, false, nil
+			}
 		}
 	}
 	if m := msgRe.FindStringSubmatch(body); m != nil {
@@ -134,6 +141,13 @@ func ParseSuricataRule(line string) (Signature, bool, error) {
 		}
 	}
 	return sig, true, nil
+}
+
+// flowbitsGatesAlert reports whether a flowbits option suppresses or gates the
+// rule's alert (noalert, isset, isnotset), which the subset cannot evaluate.
+func flowbitsGatesAlert(val string) bool {
+	cmd := strings.ToLower(strings.TrimSpace(strings.SplitN(val, ",", 2)[0]))
+	return cmd == "noalert" || cmd == "isset" || cmd == "isnotset"
 }
 
 // LoadSuricataRules parses a multi-line Suricata ruleset and registers every

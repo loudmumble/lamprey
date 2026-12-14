@@ -24,7 +24,7 @@ import (
 
 // Record / handshake constants.
 const (
-	recordHandshake   = 22
+	recordHandshake      = 22
 	handshakeClient      = 1
 	handshakeServer      = 2
 	handshakeCertificate = 11
@@ -122,50 +122,73 @@ func (c *cursor) bytes(n int) ([]byte, error) {
 // handshakeBody validates the record + handshake headers and returns the
 // handshake type and body bytes (after the 4-byte handshake header).
 func handshakeBody(data []byte) (htype int, body []byte, err error) {
+	htype, body, _, err = handshakeBodyTrunc(data)
+	return htype, body, err
+}
+
+// handshakeBodyTrunc is handshakeBody that also reports whether the record or
+// handshake message was cut short (e.g. a ClientHello spanning several TCP
+// segments when only the first segment is available).
+func handshakeBodyTrunc(data []byte) (htype int, body []byte, truncated bool, err error) {
 	c := &cursor{b: data}
 	ct, err := c.u8()
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	if ct != recordHandshake {
-		return 0, nil, fmt.Errorf("tls: not a handshake record (type %d)", ct)
+		return 0, nil, false, fmt.Errorf("tls: not a handshake record (type %d)", ct)
 	}
 	if _, err = c.u16(); err != nil { // record version
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	recLen, err := c.u16()
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	rec, err := c.bytes(recLen)
 	if err != nil {
 		// Record may be fragmented; use what we have.
 		rec = data[c.pos:]
+		truncated = true
 	}
 	hc := &cursor{b: rec}
 	htype, err = hc.u8()
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, truncated, err
 	}
 	hlen, err := hc.u24()
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, truncated, err
 	}
 	body, err = hc.bytes(hlen)
 	if err != nil {
 		body = rec[hc.pos:] // truncated; best effort
+		truncated = true
 	}
-	return htype, body, nil
+	return htype, body, truncated, nil
 }
 
+// ErrTruncated is returned when a handshake message is incomplete in the
+// supplied bytes. Fingerprints (JA3/JA4) computed from a partial ClientHello
+// would be wrong, so callers should retry on the reassembled stream instead.
+var ErrTruncated = fmt.Errorf("tls: truncated handshake message")
+
 // ParseClientHello parses a ClientHello from a TLS handshake record.
+//
+// A ClientHello that is cut short (for example because it spans several TCP
+// segments, as large post-quantum key shares do) returns ErrTruncated rather
+// than a partial result, because JA3/JA4 computed from a subset of the
+// extensions identify a different client.
 func ParseClientHello(data []byte) (*ClientHello, error) {
-	htype, body, err := handshakeBody(data)
+	htype, body, truncated, err := handshakeBodyTrunc(data)
 	if err != nil {
 		return nil, err
 	}
 	if htype != handshakeClient {
 		return nil, fmt.Errorf("tls: not a ClientHello (handshake type %d)", htype)
+	}
+	if truncated {
+		return nil, ErrTruncated
 	}
 	c := &cursor{b: body}
 	ch := &ClientHello{}
@@ -302,16 +325,16 @@ func parseU16List(d []byte) []int {
 
 // CertInfo summarizes the leaf certificate from a TLS Certificate message.
 type CertInfo struct {
-	Subject        string    `json:"subject"`
-	Issuer         string    `json:"issuer"`
-	DNSNames       []string  `json:"dns_names,omitempty"`
-	NotBefore      time.Time `json:"not_before"`
-	NotAfter       time.Time `json:"not_after"`
-	Expired        bool      `json:"expired"`
-	SelfSigned     bool      `json:"self_signed"`
-	PublicKeyBits  int       `json:"public_key_bits"`
-	SignatureAlgo  string    `json:"signature_algo"`
-	Warnings       []string  `json:"warnings,omitempty"`
+	Subject       string    `json:"subject"`
+	Issuer        string    `json:"issuer"`
+	DNSNames      []string  `json:"dns_names,omitempty"`
+	NotBefore     time.Time `json:"not_before"`
+	NotAfter      time.Time `json:"not_after"`
+	Expired       bool      `json:"expired"`
+	SelfSigned    bool      `json:"self_signed"`
+	PublicKeyBits int       `json:"public_key_bits"`
+	SignatureAlgo string    `json:"signature_algo"`
+	Warnings      []string  `json:"warnings,omitempty"`
 }
 
 // findHandshakeMessage scans a sequence of TLS handshake records and

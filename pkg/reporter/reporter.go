@@ -132,8 +132,19 @@ func (r *TrafficReporter) BuildReport(opts BuildReportOpts) *TrafficReport {
 				protoCounts[proto]++
 			}
 		}
-		for proto, count := range protoCounts {
-			section.Add(map[string]interface{}{"protocol": proto, "count": count})
+		// Deterministic order (most packets first, then name) so reports diff cleanly.
+		protos := make([]string, 0, len(protoCounts))
+		for proto := range protoCounts {
+			protos = append(protos, proto)
+		}
+		sort.Slice(protos, func(i, j int) bool {
+			if protoCounts[protos[i]] != protoCounts[protos[j]] {
+				return protoCounts[protos[i]] > protoCounts[protos[j]]
+			}
+			return protos[i] < protos[j]
+		})
+		for _, proto := range protos {
+			section.Add(map[string]interface{}{"protocol": proto, "count": protoCounts[proto]})
 		}
 		section.Summary = fmt.Sprintf("%d packets analyzed, %d protocols detected", len(opts.Dissections), len(protoCounts))
 		report.AddSection(section)

@@ -112,3 +112,47 @@ alert tcp any any -> any any (msg:"notset-only"; flowbits:isnotset,auth_ok; sid:
 		t.Fatalf("LoadRulesAuto(.SURICATA): loaded=%d err=%v", loaded, err)
 	}
 }
+
+// Flowbits are per-flow in Suricata: a bit set on the client->server direction
+// must be visible when scanning the server->client direction of the same flow.
+func TestFlowbitsBidirectionalKey(t *testing.T) {
+	rules := `
+alert tcp any any -> any 80 (msg:"req"; content:"GET /cfg"; flowbits:set,cfg; flowbits:noalert; sid:1;)
+alert tcp any 80 -> any any (msg:"resp"; content:"200 OK"; flowbits:isset,cfg; sid:2;)
+`
+	e := NewRuleEngine()
+	if n, err := e.LoadSuricataRulesFull([]byte(rules)); err != nil || n != 2 {
+		t.Fatalf("load: n=%d err=%v", n, err)
+	}
+	req := &PacketMeta{Proto: "tcp", SrcIP: "10.0.0.5", SrcPort: 40004, DstIP: "10.0.0.80", DstPort: 80}
+	resp := &PacketMeta{Proto: "tcp", SrcIP: "10.0.0.80", SrcPort: 80, DstIP: "10.0.0.5", DstPort: 40004}
+	if FlowBitsKey("tcp", req.SrcIP, req.SrcPort, req.DstIP, req.DstPort) != FlowBitsKey("tcp", resp.SrcIP, resp.SrcPort, resp.DstIP, resp.DstPort) {
+		t.Fatal("FlowBitsKey must be direction-independent")
+	}
+	k := FlowBitsKey("tcp", req.SrcIP, req.SrcPort, req.DstIP, req.DstPort)
+	if hits := e.ScanWithMeta([]byte("GET /cfg HTTP/1.1"), k, req); len(hits) != 0 {
+		t.Fatalf("noalert rule produced %d hits", len(hits))
+	}
+	if hits := e.ScanWithMeta([]byte("HTTP/1.1 200 OK"), k, resp); len(hits) != 1 || hits[0].SID != 2 {
+		t.Fatalf("response rule should fire once after request set the bit, got %+v", hits)
+	}
+}
+
+// The fast-path Suricata subset cannot evaluate flowbits, so rules gated by
+// flowbits (noalert/isset/isnotset) must be skipped instead of alerting on
+// their first content alone.
+func TestSubsetSkipsFlowbitsGatedRules(t *testing.T) {
+	rules := `
+alert tcp any any -> any any (msg:"setter"; content:"GET /cfg"; flowbits:set,cfg; flowbits:noalert; sid:1;)
+alert tcp any any -> any any (msg:"gated"; content:"200 OK"; flowbits:isset,cfg; sid:2;)
+alert tcp any any -> any any (msg:"plain"; content:"beacon"; flowbits:set,b; sid:3;)
+`
+	s := NewScanner()
+	n, err := s.LoadSuricataRules([]byte(rules))
+	if err != nil || n != 1 {
+		t.Fatalf("expected only the ungated rule to load, n=%d err=%v", n, err)
+	}
+	if len(s.ScanPayload([]byte("GET /cfg HTTP/1.1"))) != 0 {
+		t.Fatal("noalert rule must not alert in the subset engine")
+	}
+}

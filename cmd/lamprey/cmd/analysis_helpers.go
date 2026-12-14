@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"fmt"
+	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -162,8 +164,15 @@ func alertsFromReport(report *reporter.TrafficReport) []alert.Event {
 			ev.Name = firstNonEmpty(asString(row["signature"]), asString(row["type"]),
 				asString(row["domain"]), asString(row["indicator"]), s.Title)
 			ev.Message = firstNonEmpty(asString(row["description"]), asString(row["reason"]), ev.Name)
-			ev.Src = firstNonEmpty(asString(row["src_ip"]), asString(row["src"]))
-			ev.Dst = firstNonEmpty(asString(row["dst_ip"]), asString(row["dst"]))
+			var srcPort, dstPort string
+			ev.Src, srcPort = splitEndpoint(firstNonEmpty(asString(row["src_ip"]), asString(row["src"])))
+			ev.Dst, dstPort = splitEndpoint(firstNonEmpty(asString(row["dst_ip"]), asString(row["dst"])))
+			if srcPort != "" {
+				ev.Fields["src_port"] = srcPort
+			}
+			if dstPort != "" {
+				ev.Fields["dst_port"] = dstPort
+			}
 			for k, v := range row {
 				switch k {
 				case "severity", "src_ip", "dst_ip", "src", "dst", "description":
@@ -175,6 +184,22 @@ func alertsFromReport(report *reporter.TrafficReport) []alert.Event {
 		}
 	}
 	return events
+}
+
+// splitEndpoint separates an "ip:port" / "[ipv6]:port" endpoint into address
+// and port so SIEM formats get a bare IP in src/dst (CEF/LEEF require an
+// address there). Values without a port are returned unchanged.
+func splitEndpoint(v string) (host, port string) {
+	if v == "" {
+		return "", ""
+	}
+	if net.ParseIP(v) != nil {
+		return v, ""
+	}
+	if h, p, err := net.SplitHostPort(v); err == nil && net.ParseIP(h) != nil {
+		return h, p
+	}
+	return v, ""
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -214,6 +239,7 @@ func collectHTTP(streams []*reassembly.ReassembledStream, det *detector.Credenti
 			if det != nil {
 				for _, f := range det.ScanPayload(m.Body) {
 					f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+					f.SrcPort, f.DstPort = s.SrcPort, s.DstPort
 					creds = append(creds, f)
 				}
 			}
@@ -350,7 +376,7 @@ func buildSessionPayload(packetCount, findingsCount, sectionsCount int, hosts []
 	for _, h := range hosts {
 		hostSet[h.IP] = true
 		for p := range h.Services {
-			portSet[fmt.Sprintf("%s:%d", h.IP, p)] = true
+			portSet[net.JoinHostPort(h.IP, strconv.Itoa(p))] = true
 		}
 	}
 	ja3Set := map[string]bool{}

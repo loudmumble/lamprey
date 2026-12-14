@@ -98,6 +98,9 @@ func TestStreamAuthTokenAndTLS(t *testing.T) {
 	}
 	defer conn.Close()
 
+	// The client's handshake completes before the server registers the
+	// connection; wait for registration so the broadcast is not raced.
+	waitForConnectedClients(t, srv, 1)
 	srv.Broadcast(&WSMessage{Event: "alert", Data: map[string]interface{}{"ok": true}})
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 	_, msg, err := conn.ReadMessage()
@@ -107,4 +110,18 @@ func TestStreamAuthTokenAndTLS(t *testing.T) {
 	if m, err := WSMessageFromJSON(string(msg)); err != nil || m.Event != "alert" {
 		t.Errorf("unexpected wss message: %s (err=%v)", string(msg), err)
 	}
+}
+
+// waitForConnectedClients blocks until the server has registered n WebSocket
+// connections (or fails the test after 2s).
+func waitForConnectedClients(t *testing.T, srv *StreamServer, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, _ := srv.Status()["connected_clients"].(int); c >= n {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d connected client(s)", n)
 }
