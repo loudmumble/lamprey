@@ -218,7 +218,7 @@ func isEphemeralPort(p int) bool { return p >= ephemeralPortMin }
 // serviceSides decides which endpoint of a packet (if any) is evidently a
 // listening service, so client source ports and unanswered probes are not
 // reported as open ports:
-//   - TCP SYN without ACK and RST packets prove nothing (port may be closed);
+//   - TCP packets without ACK (SYN, NULL, FIN probes) and RSTs prove nothing;
 //   - TCP SYN-ACK proves the sender is listening on its source port;
 //   - other TCP/UDP traffic attributes the service to the side using a
 //     non-ephemeral port while the peer uses an ephemeral one (TCP only, the
@@ -233,6 +233,11 @@ func serviceSides(p *capture.ParsedPacket) (srcSvc, dstSvc bool) {
 		}
 		if t.IsSynAck() {
 			return true, false
+		}
+		// The port-based fallback needs established traffic: NULL, FIN-only and
+		// other probes without ACK prove nothing about the peer listening.
+		if t.Flags&capture.TCPAck == 0 {
+			return false, false
 		}
 		sp, dp := t.SrcPort, t.DstPort
 		switch {

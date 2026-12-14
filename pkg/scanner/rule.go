@@ -209,6 +209,19 @@ func (e *RuleEngine) Scan(payload []byte, flowKey string) []RuleHit {
 // ScanWithMeta evaluates every rule against payload, enforcing Rule.Header
 // constraints against meta when both are non-nil.
 func (e *RuleEngine) ScanWithMeta(payload []byte, flowKey string, meta *PacketMeta) []RuleHit {
+	return e.scan(payload, flowKey, meta, true)
+}
+
+// EvaluateWithMeta is ScanWithMeta without flowbits side effects: rules are
+// checked against the flow's current bits, but set/unset/toggle are not
+// applied. Use it to re-scan data whose flowbits effects were already applied
+// in packet order (e.g. a live reassembled stream flushed after its packets
+// were scanned), so a late replay cannot restore a bit a later packet cleared.
+func (e *RuleEngine) EvaluateWithMeta(payload []byte, flowKey string, meta *PacketMeta) []RuleHit {
+	return e.scan(payload, flowKey, meta, false)
+}
+
+func (e *RuleEngine) scan(payload []byte, flowKey string, meta *PacketMeta, applyBits bool) []RuleHit {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	state := e.flows[flowKey] // read-only lookup until a rule modifies a bit
@@ -257,7 +270,7 @@ func (e *RuleEngine) ScanWithMeta(payload []byte, flowKey string, meta *PacketMe
 			continue
 		}
 		// Criteria satisfied: apply flowbits mutations.
-		if len(r.FlowbitsSet) > 0 || len(r.FlowbitsUnset) > 0 || len(r.FlowbitsToggle) > 0 {
+		if applyBits && (len(r.FlowbitsSet) > 0 || len(r.FlowbitsUnset) > 0 || len(r.FlowbitsToggle) > 0) {
 			if state == nil {
 				state = e.getOrCreateBitsLocked(flowKey)
 			}

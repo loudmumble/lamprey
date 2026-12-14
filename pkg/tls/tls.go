@@ -130,28 +130,53 @@ func handshakeBody(data []byte) (htype int, body []byte, err error) {
 // handshake message was cut short (e.g. a ClientHello spanning several TCP
 // segments when only the first segment is available).
 func handshakeBodyTrunc(data []byte) (htype int, body []byte, truncated bool, err error) {
-	c := &cursor{b: data}
-	ct, err := c.u8()
-	if err != nil {
-		return 0, nil, false, err
+	// A handshake message may span several consecutive handshake records
+	// (RFC 8446 §5.1), so concatenate record fragments until the declared
+	// message length is available or the handshake records run out.
+	var msg []byte
+	off := 0
+	first := true
+	need := -1 // total bytes (4-byte header + body) of the first message, once known
+	for off < len(data) && (need < 0 || len(msg) < need) {
+		c := &cursor{b: data[off:]}
+		ct, err := c.u8()
+		if err != nil {
+			break
+		}
+		if ct != recordHandshake {
+			if first {
+				return 0, nil, false, fmt.Errorf("tls: not a handshake record (type %d)", ct)
+			}
+			break
+		}
+		if _, err = c.u16(); err != nil { // record version
+			if first {
+				return 0, nil, false, err
+			}
+			break
+		}
+		recLen, err := c.u16()
+		if err != nil {
+			if first {
+				return 0, nil, false, err
+			}
+			break
+		}
+		rec, err := c.bytes(recLen)
+		if err != nil {
+			// Record cut short; use what we have.
+			msg = append(msg, data[off+c.pos:]...)
+			truncated = true
+			break
+		}
+		msg = append(msg, rec...)
+		off += c.pos
+		first = false
+		if need < 0 && len(msg) >= 4 {
+			need = 4 + (int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3]))
+		}
 	}
-	if ct != recordHandshake {
-		return 0, nil, false, fmt.Errorf("tls: not a handshake record (type %d)", ct)
-	}
-	if _, err = c.u16(); err != nil { // record version
-		return 0, nil, false, err
-	}
-	recLen, err := c.u16()
-	if err != nil {
-		return 0, nil, false, err
-	}
-	rec, err := c.bytes(recLen)
-	if err != nil {
-		// Record may be fragmented; use what we have.
-		rec = data[c.pos:]
-		truncated = true
-	}
-	hc := &cursor{b: rec}
+	hc := &cursor{b: msg}
 	htype, err = hc.u8()
 	if err != nil {
 		return 0, nil, truncated, err
@@ -162,7 +187,7 @@ func handshakeBodyTrunc(data []byte) (htype int, body []byte, truncated bool, er
 	}
 	body, err = hc.bytes(hlen)
 	if err != nil {
-		body = rec[hc.pos:] // truncated; best effort
+		body = msg[hc.pos:] // truncated; best effort
 		truncated = true
 	}
 	return htype, body, truncated, nil

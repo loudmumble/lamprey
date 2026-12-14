@@ -216,7 +216,9 @@ func (e *liveEngine) inspectStream(s *reassembly.ReassembledStream, now time.Tim
 			Proto: "tcp", SrcIP: s.SrcIP, DstIP: s.DstIP,
 			SrcPort: s.SrcPort, DstPort: s.DstPort,
 		}
-		for _, h := range e.ruleEng.ScanWithMeta(s.Data, scanner.FlowBitsKey("tcp", s.SrcIP, s.SrcPort, s.DstIP, s.DstPort), meta) {
+		// Flowbits were already applied in packet order by detect(); evaluate the
+		// flushed stream read-only so a late flush cannot re-set a cleared bit.
+		for _, h := range e.ruleEng.EvaluateWithMeta(s.Data, scanner.FlowBitsKey("tcp", s.SrcIP, s.SrcPort, s.DstIP, s.DstPort), meta) {
 			key := "suricata|" + h.Name
 			if e.wasFlowEmitted(fk, key) {
 				continue

@@ -78,3 +78,19 @@ func TestGetAllHostsDeterministicOrder(t *testing.T) {
 		}
 	}
 }
+
+// NULL, FIN and Xmas probes carry no ACK and prove nothing about the
+// destination; the probe's source must not become a service either.
+func TestServicesIgnoreNonACKProbes(t *testing.T) {
+	ti := NewTargetIdentifier()
+	for i, fl := range []int{0, capture.TCPFin, capture.TCPFin | capture.TCPPsh | capture.TCPUrg} {
+		ti.Process(tcpPkt("10.0.0.77", "10.0.0.81", 50000+i, 22+i, fl))
+		ti.Process(tcpPkt("10.0.0.77", "10.0.0.81", 443, 8000+i, fl))
+	}
+	if h := ti.GetHost("10.0.0.81"); h != nil && len(h.Services) != 0 {
+		t.Fatalf("probe target should have 0 services, got %d", len(h.Services))
+	}
+	if h := ti.GetHost("10.0.0.77"); h != nil && len(h.Services) != 0 {
+		t.Fatalf("probe source should have 0 services, got %d", len(h.Services))
+	}
+}

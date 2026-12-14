@@ -156,3 +156,40 @@ alert tcp any any -> any any (msg:"plain"; content:"beacon"; flowbits:set,b; sid
 		t.Fatal("noalert rule must not alert in the subset engine")
 	}
 }
+
+// A flowbits-gated rule with a hex content must not stop later rules from
+// loading in the subset engine: the gate is checked before content decoding.
+func TestSubsetGatedHexRuleDoesNotAbortLoad(t *testing.T) {
+	rules := `
+alert tcp any any -> any any (msg:"gated hex"; content:"|41,42|"; flowbits:isset,x; sid:1;)
+alert tcp any any -> any any (msg:"plain"; content:"beacon"; sid:2;)
+`
+	s := NewScanner()
+	n, err := s.LoadSuricataRules([]byte(rules))
+	if err != nil || n != 1 {
+		t.Fatalf("expected the later plain rule to load, n=%d err=%v", n, err)
+	}
+	if len(s.ScanPayload([]byte("xx beacon xx"))) != 1 {
+		t.Fatal("plain rule should match")
+	}
+}
+
+// EvaluateWithMeta is read-only: replaying the same bytes (as the live path
+// does when it re-inspects a growing stream) must not set flowbits.
+func TestEvaluateWithMetaDoesNotMutateFlowbits(t *testing.T) {
+	rules := `
+alert tcp any any -> any 80 (msg:"req"; content:"GET /cfg"; flowbits:set,cfg; flowbits:noalert; sid:1;)
+alert tcp any 80 -> any any (msg:"resp"; content:"200 OK"; flowbits:isset,cfg; sid:2;)
+`
+	e := NewRuleEngine()
+	if _, err := e.LoadSuricataRulesFull([]byte(rules)); err != nil {
+		t.Fatal(err)
+	}
+	req := &PacketMeta{Proto: "tcp", SrcIP: "10.0.0.5", SrcPort: 40004, DstIP: "10.0.0.80", DstPort: 80}
+	resp := &PacketMeta{Proto: "tcp", SrcIP: "10.0.0.80", SrcPort: 80, DstIP: "10.0.0.5", DstPort: 40004}
+	k := FlowBitsKey("tcp", req.SrcIP, req.SrcPort, req.DstIP, req.DstPort)
+	e.EvaluateWithMeta([]byte("GET /cfg HTTP/1.1"), k, req)
+	if hits := e.EvaluateWithMeta([]byte("HTTP/1.1 200 OK"), k, resp); len(hits) != 0 {
+		t.Fatalf("EvaluateWithMeta must not set bits, got %+v", hits)
+	}
+}
