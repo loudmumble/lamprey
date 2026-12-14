@@ -182,3 +182,32 @@ func TestParseClientHelloTruncated(t *testing.T) {
 		t.Fatalf("truncated hello: err=%v, want ErrTruncated", err)
 	}
 }
+
+// A ClientHello fragmented across two handshake records must be reassembled
+// and fingerprint identically to the single-record form.
+func TestParseClientHelloMultiRecord(t *testing.T) {
+	full := buildClientHello()
+	hs := full[5:]
+	split := 40
+	var multi []byte
+	for _, frag := range [][]byte{hs[:split], hs[split:]} {
+		multi = append(multi, recordHandshake, 0x03, 0x01)
+		multi = append(multi, u16b(len(frag))...)
+		multi = append(multi, frag...)
+	}
+	want, err := ParseClientHello(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseClientHello(multi)
+	if err != nil {
+		t.Fatalf("multi-record hello: %v", err)
+	}
+	if got.SNI != want.SNI || got.JA3() != want.JA3() || got.JA4() != want.JA4() {
+		t.Fatalf("multi-record mismatch: got %+v want %+v", got, want)
+	}
+	// Missing the second fragment is still truncation.
+	if _, err := ParseClientHello(multi[:5+split]); err != ErrTruncated {
+		t.Fatalf("first fragment only: err=%v, want ErrTruncated", err)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"time"
+	"unsafe"
 
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
@@ -68,6 +69,11 @@ func (pc *PacketCapture) StartLiveCaptureCtxBPF(ctx context.Context, iface strin
 	if err := unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: htons(unix.ETH_P_ALL), Ifindex: ifi.Index}); err != nil {
 		return fmt.Errorf("bind interface %s: %w", iface, err)
 	}
+	// Kernel receive timestamps, so queueing delay in userspace does not
+	// distort saved captures or timing-based anomaly detection.
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TIMESTAMPNS, 1); err != nil {
+		return fmt.Errorf("enable socket timestamps: %w", err)
+	}
 	tv := unix.NsecToTimeval(liveReadTimeout.Nanoseconds())
 	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
 		return fmt.Errorf("set read timeout: %w", err)
@@ -79,11 +85,12 @@ func (pc *PacketCapture) StartLiveCaptureCtxBPF(ctx context.Context, iface strin
 	isLoopback := ifi.Flags&net.FlagLoopback != 0
 
 	buf := make([]byte, liveSnapLen)
+	oob := make([]byte, unix.CmsgSpace(int(unsafe.Sizeof(unix.Timespec{}))))
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		n, from, err := unix.Recvfrom(fd, buf, 0)
+		n, oobn, _, from, err := unix.Recvmsg(fd, buf, oob, 0)
 		if err != nil {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EINTR) {
 				continue
@@ -93,8 +100,13 @@ func (pc *PacketCapture) StartLiveCaptureCtxBPF(ctx context.Context, iface strin
 			}
 			return fmt.Errorf("read packet: %w", err)
 		}
-		if isLoopback {
-			if ll, ok := from.(*unix.SockaddrLinklayer); ok && ll.Pkttype == unix.PACKET_OUTGOING {
+		if ll, ok := from.(*unix.SockaddrLinklayer); ok {
+			// Frames queued between socket() and bind() may come from any
+			// interface; only accept the requested one.
+			if ll.Ifindex != ifi.Index {
+				continue
+			}
+			if isLoopback && ll.Pkttype == unix.PACKET_OUTGOING {
 				continue
 			}
 		}
@@ -106,9 +118,24 @@ func (pc *PacketCapture) StartLiveCaptureCtxBPF(ctx context.Context, iface strin
 		}
 		data := make([]byte, n)
 		copy(data, buf[:n])
-		ts := float64(time.Now().UnixNano()) / 1_000_000_000.0
+		ts := kernelTimestamp(oob[:oobn])
 		if !cb(pc.parsePacket(data, ts)) {
 			return nil
 		}
 	}
+}
+
+// kernelTimestamp extracts the SO_TIMESTAMPNS receive time from a control
+// message buffer, falling back to the current time when it is absent.
+func kernelTimestamp(oob []byte) float64 {
+	if msgs, err := unix.ParseSocketControlMessage(oob); err == nil {
+		for _, m := range msgs {
+			if m.Header.Level == unix.SOL_SOCKET && m.Header.Type == unix.SCM_TIMESTAMPNS &&
+				len(m.Data) >= int(unsafe.Sizeof(unix.Timespec{})) {
+				t := *(*unix.Timespec)(unsafe.Pointer(&m.Data[0]))
+				return float64(t.Sec) + float64(t.Nsec)/1e9
+			}
+		}
+	}
+	return float64(time.Now().UnixNano()) / 1e9
 }
