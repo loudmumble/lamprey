@@ -4,9 +4,10 @@ package detector
 
 import (
 	"encoding/base64"
-	"fmt"
 	"math"
+	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -87,10 +88,10 @@ func (f *CredentialFinding) Summary() map[string]interface{} {
 	}
 	var src, dst interface{}
 	if f.SrcIP != "" {
-		src = fmt.Sprintf("%s:%d", f.SrcIP, f.SrcPort)
+		src = net.JoinHostPort(f.SrcIP, strconv.Itoa(f.SrcPort))
 	}
 	if f.DstIP != "" {
-		dst = fmt.Sprintf("%s:%d", f.DstIP, f.DstPort)
+		dst = net.JoinHostPort(f.DstIP, strconv.Itoa(f.DstPort))
 	}
 	return map[string]interface{}{
 		"type":       string(f.CredentialType),

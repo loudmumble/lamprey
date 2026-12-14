@@ -150,9 +150,9 @@ func (e *liveEngine) emitIOCOnce(m ioc.Match, src, dst string, now time.Time) (a
 	e.seenIOC[key] = true
 	return alert.Event{
 		Time: now, Category: "ioc", Severity: "high",
-		Name: string(m.Type) + ":" + m.Indicator,
+		Name:    string(m.Type) + ":" + m.Indicator,
 		Message: "IOC match: " + m.Indicator,
-		Src: src, Dst: dst,
+		Src:     src, Dst: dst,
 		Fields: map[string]string{"ioc_type": string(m.Type), "indicator": m.Indicator},
 	}, true
 }
@@ -167,7 +167,7 @@ func (e *liveEngine) emitDoHOnce(f *dns.Finding, src, dst string, now time.Time)
 	}
 	e.seenDoH[key] = true
 	return alert.Event{
-		Time: now, Category: "dns", Severity: "medium",
+		Time: now, Category: "dns", Severity: f.Severity(),
 		Name: string(f.Type), Message: f.Reason, Src: src, Dst: dst,
 	}, true
 }
@@ -216,7 +216,7 @@ func (e *liveEngine) inspectStream(s *reassembly.ReassembledStream, now time.Tim
 			Proto: "tcp", SrcIP: s.SrcIP, DstIP: s.DstIP,
 			SrcPort: s.SrcPort, DstPort: s.DstPort,
 		}
-		for _, h := range e.ruleEng.ScanWithMeta(s.Data, fk, meta) {
+		for _, h := range e.ruleEng.ScanWithMeta(s.Data, scanner.FlowBitsKey("tcp", s.SrcIP, s.SrcPort, s.DstIP, s.DstPort), meta) {
 			key := "suricata|" + h.Name
 			if e.wasFlowEmitted(fk, key) {
 				continue
@@ -379,10 +379,7 @@ func (e *liveEngine) detect(p *capture.ParsedPacket) (string, []alert.Event) {
 				Proto: protoName, SrcIP: src, DstIP: dst,
 				SrcPort: sp, DstPort: dp,
 			}
-			rk := flowKey
-			if rk == "" && p.IP != nil {
-				rk = dirKey(src, sp, dst, dp)
-			}
+			rk := scanner.FlowBitsKey(protoName, src, sp, dst, dp)
 			for _, h := range e.ruleEng.ScanWithMeta(p.Payload, rk, meta) {
 				e.markFlowEmitted(flowKey, "suricata|"+h.Name)
 				events = append(events, alert.Event{
@@ -441,7 +438,7 @@ func (e *liveEngine) detect(p *capture.ParsedPacket) (string, []alert.Event) {
 		if msg, err := dns.Parse(payload); err == nil {
 			for _, f := range e.dnsDet.Inspect(msg) {
 				events = append(events, alert.Event{
-					Time: now, Category: "dns", Severity: "high",
+					Time: now, Category: "dns", Severity: f.Severity(),
 					Name: string(f.Type), Message: f.Reason, Src: src, Dst: dst,
 				})
 			}
@@ -469,23 +466,12 @@ func (e *liveEngine) detect(p *capture.ParsedPacket) (string, []alert.Event) {
 			continue
 		}
 		events = append(events, alert.Event{
-			Time: now, Category: "anomaly", Severity: severityForScore(a.Score),
+			Time: now, Category: "anomaly", Severity: a.Severity(),
 			Name: string(a.AnomalyType), Message: a.Description, Src: a.SrcIP, Dst: a.DstIP,
 		})
 	}
 
 	return string(d.Protocol), events
-}
-
-func severityForScore(score float64) string {
-	switch {
-	case score >= 0.8:
-		return "high"
-	case score >= 0.5:
-		return "medium"
-	default:
-		return "low"
-	}
 }
 
 func validAlertFormat(f string) bool {

@@ -3,6 +3,7 @@
 package target
 
 import (
+	"net/netip"
 	"sort"
 	"sync"
 
@@ -208,6 +209,55 @@ func NewTargetIdentifier() *TargetIdentifier {
 	}
 }
 
+// ephemeralPortMin is the start of the dynamic/ephemeral port range used by
+// Linux (32768+) and Windows/IANA (49152+) client sockets.
+const ephemeralPortMin = 32768
+
+func isEphemeralPort(p int) bool { return p >= ephemeralPortMin }
+
+// serviceSides decides which endpoint of a packet (if any) is evidently a
+// listening service, so client source ports and unanswered probes are not
+// reported as open ports:
+//   - TCP SYN without ACK and RST packets prove nothing (port may be closed);
+//   - TCP SYN-ACK proves the sender is listening on its source port;
+//   - other TCP/UDP traffic attributes the service to the side using a
+//     non-ephemeral port while the peer uses an ephemeral one (TCP only, the
+//     lower port when both are non-ephemeral). For UDP only the sender is
+//     credited, since a datagram to a port does not prove anything listens.
+func serviceSides(p *capture.ParsedPacket) (srcSvc, dstSvc bool) {
+	switch {
+	case p.TCP != nil:
+		t := p.TCP
+		if t.Flags&capture.TCPRst != 0 || t.IsSyn() {
+			return false, false
+		}
+		if t.IsSynAck() {
+			return true, false
+		}
+		sp, dp := t.SrcPort, t.DstPort
+		switch {
+		case !isEphemeralPort(sp) && isEphemeralPort(dp):
+			return true, false
+		case isEphemeralPort(sp) && !isEphemeralPort(dp):
+			return false, true
+		case !isEphemeralPort(sp) && !isEphemeralPort(dp):
+			if sp < dp {
+				return true, false
+			}
+			if dp < sp {
+				return false, true
+			}
+		}
+		return false, false
+	case p.UDP != nil:
+		sp, dp := p.UDP.SrcPort, p.UDP.DstPort
+		if (!isEphemeralPort(sp) && isEphemeralPort(dp)) || (sp == dp && !isEphemeralPort(sp)) {
+			return true, false
+		}
+	}
+	return false, false
+}
+
 // Process processes a single packet to update host profiles.
 func (t *TargetIdentifier) Process(packet *capture.ParsedPacket) []*HostProfile {
 	t.mu.Lock()
@@ -226,11 +276,13 @@ func (t *TargetIdentifier) Process(packet *capture.ParsedPacket) []*HostProfile 
 	if packet.Ethernet != nil {
 		src.MACAddress = packet.Ethernet.SrcMAC
 	}
-	if packet.TCP != nil {
-		src.AddService(packet.TCP.SrcPort, "tcp", "", packet.Timestamp)
-	}
-	if packet.UDP != nil {
-		src.AddService(packet.UDP.SrcPort, "udp", "", packet.Timestamp)
+	srcSvc, dstSvc := serviceSides(packet)
+	if srcSvc {
+		if packet.TCP != nil {
+			src.AddService(packet.TCP.SrcPort, "tcp", "", packet.Timestamp)
+		} else if packet.UDP != nil {
+			src.AddService(packet.UDP.SrcPort, "udp", "", packet.Timestamp)
+		}
 	}
 	updated = append(updated, src)
 
@@ -241,11 +293,12 @@ func (t *TargetIdentifier) Process(packet *capture.ParsedPacket) []*HostProfile 
 	if packet.Ethernet != nil {
 		dst.MACAddress = packet.Ethernet.DstMAC
 	}
-	if packet.TCP != nil {
-		dst.AddService(packet.TCP.DstPort, "tcp", "", packet.Timestamp)
-	}
-	if packet.UDP != nil {
-		dst.AddService(packet.UDP.DstPort, "udp", "", packet.Timestamp)
+	if dstSvc {
+		if packet.TCP != nil {
+			dst.AddService(packet.TCP.DstPort, "tcp", "", packet.Timestamp)
+		} else if packet.UDP != nil {
+			dst.AddService(packet.UDP.DstPort, "udp", "", packet.Timestamp)
+		}
 	}
 	updated = append(updated, dst)
 
@@ -281,7 +334,20 @@ func (t *TargetIdentifier) GetAllHosts() []*HostProfile {
 	for _, h := range t.Hosts {
 		hosts = append(hosts, h.clone())
 	}
+	// Deterministic order (by numeric address) so output is reproducible.
+	sort.Slice(hosts, func(i, j int) bool { return lessIP(hosts[i].IP, hosts[j].IP) })
 	return hosts
+}
+
+// lessIP orders addresses numerically (IPv4 before IPv6), falling back to
+// string order for unparsable values.
+func lessIP(a, b string) bool {
+	pa, ea := netip.ParseAddr(a)
+	pb, eb := netip.ParseAddr(b)
+	if ea != nil || eb != nil {
+		return a < b
+	}
+	return pa.Unmap().Less(pb.Unmap())
 }
 
 // GetServicesByPort finds all hosts running a service on a given port.

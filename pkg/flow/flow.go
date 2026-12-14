@@ -6,7 +6,9 @@ package flow
 
 import (
 	"fmt"
+	"net"
 	"sort"
+	"strconv"
 	"sync"
 
 	"github.com/loudmumble/lamprey/pkg/capture"
@@ -50,8 +52,8 @@ func (f *Flow) Summary() map[string]interface{} {
 	sort.Strings(flags)
 	return map[string]interface{}{
 		"proto":     f.Proto,
-		"src":       fmt.Sprintf("%s:%d", f.SrcIP, f.SrcPort),
-		"dst":       fmt.Sprintf("%s:%d", f.DstIP, f.DstPort),
+		"src":       net.JoinHostPort(f.SrcIP, strconv.Itoa(f.SrcPort)),
+		"dst":       net.JoinHostPort(f.DstIP, strconv.Itoa(f.DstPort)),
 		"packets":   f.Packets(),
 		"bytes":     f.Bytes(),
 		"tx_bytes":  f.TxBytes,

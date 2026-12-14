@@ -55,3 +55,32 @@ func TestWSOriginRejectedAndSubscriptionFiltering(t *testing.T) {
 		t.Errorf("expected filtered 'alert' event, got %q", m.Event)
 	}
 }
+
+// TestWSOriginDNSRebindingRejected verifies that an Origin whose host merely
+// equals the request Host (the DNS-rebinding shape) is not trusted, while an
+// explicitly allowlisted origin is.
+func TestWSOriginDNSRebindingRejected(t *testing.T) {
+	srv := NewStreamServer("127.0.0.1", 18772)
+	srv.AllowedOrigins = []string{"https://dash.example:8443"}
+	info := srv.Start()
+	if errStr, ok := info["error"]; ok {
+		t.Fatalf("server failed to start: %v", errStr)
+	}
+	defer srv.Stop()
+
+	req := func(origin, host string) bool {
+		r, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:18772/ws", nil)
+		r.Host = host
+		r.Header.Set("Origin", origin)
+		return srv.checkOrigin(r)
+	}
+	if req("http://attacker.example:18772", "attacker.example:18772") {
+		t.Fatal("Origin matching a rebinding Host header must be rejected")
+	}
+	if !req("http://localhost:3000", "127.0.0.1:18772") {
+		t.Fatal("loopback origin should be allowed")
+	}
+	if !req("https://dash.example:8443", "127.0.0.1:18772") {
+		t.Fatal("allowlisted origin should be allowed")
+	}
+}

@@ -15,13 +15,14 @@ import (
 )
 
 var (
-	streamHost    string
-	streamPort    int
-	streamPcap    string
-	streamIface   string
-	streamToken   string
-	streamTLSCert string
-	streamTLSKey  string
+	streamHost         string
+	streamPort         int
+	streamPcap         string
+	streamIface        string
+	streamToken        string
+	streamTLSCert      string
+	streamTLSKey       string
+	streamAllowOrigins []string
 )
 
 var streamCmd = &cobra.Command{
@@ -44,6 +45,7 @@ var streamCmd = &cobra.Command{
 		server.AuthToken = tok
 		server.TLSCertFile = streamTLSCert
 		server.TLSKeyFile = streamTLSKey
+		server.AllowedOrigins = streamAllowOrigins
 		if streamPcap != "" {
 			server.ReplayOnConnect = true
 		}
@@ -196,6 +198,7 @@ func init() {
 	streamCmd.Flags().IntVar(&streamPort, "port", 8765, "WebSocket bind port")
 	streamCmd.Flags().StringVar(&streamPcap, "pcap", "", "Replay a PCAP file as analysis events")
 	streamCmd.Flags().StringVar(&streamIface, "iface", "", "Live-capture an interface and stream events (Linux)")
+	streamCmd.Flags().StringSliceVar(&streamAllowOrigins, "allow-origin", nil, "Extra browser Origin(s) allowed to connect, e.g. https://dash.example:8443 (loopback origins are always allowed)")
 	streamCmd.Flags().StringVar(&streamToken, "token", "", "Bearer token required on /ws connections (or LAMPREY_STREAM_TOKEN env var)")
 	streamCmd.Flags().StringVar(&streamTLSCert, "tls-cert", "", "TLS certificate PEM file (enables wss://)")
 	streamCmd.Flags().StringVar(&streamTLSKey, "tls-key", "", "TLS private key PEM file (enables wss://)")

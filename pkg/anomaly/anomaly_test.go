@@ -299,3 +299,32 @@ func itoaA(n int) string {
 	}
 	return string(b)
 }
+
+func TestUnusualPortOncePerFlowAndSeverity(t *testing.T) {
+	d := NewAnomalyDetector(2.0)
+	count := 0
+	for i := 0; i < 10; i++ {
+		p := &capture.ParsedPacket{
+			Timestamp: float64(1000 + i),
+			IP:        &capture.IPHeader{SrcIP: "10.0.0.5", DstIP: "10.0.0.80", TTL: 64, Protocol: capture.ProtoTCP},
+			TCP:       &capture.TCPHeader{SrcPort: 40000, DstPort: 6667, DataOffset: 5, Flags: capture.TCPAck},
+		}
+		for _, a := range d.Analyze(p) {
+			if a.AnomalyType == TypeUnusualPort {
+				count++
+				if a.Summary()["severity"] != "low" {
+					t.Errorf("unusual_port severity = %v, want low", a.Summary()["severity"])
+				}
+			}
+			if a.AnomalyType == TypeNewConnection && a.Summary()["severity"] != "info" {
+				t.Errorf("new_connection severity = %v, want info", a.Summary()["severity"])
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("unusual_port should fire once per flow, fired %d times", count)
+	}
+	if SeverityForScore(0.9) != "high" || SeverityForScore(0.6) != "medium" || SeverityForScore(0.1) != "low" {
+		t.Fatal("SeverityForScore mapping changed")
+	}
+}

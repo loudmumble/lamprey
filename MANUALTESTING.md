@@ -1,5 +1,9 @@
 # Lamprey Manual Testing Guide
 
+The repository does not ship a capture (`*.pcap` is git-ignored). Record one first, for example
+`sudo ./build/lamprey sniff eth0 --duration 30s --write test.pcap`, or use any capture of your own
+as `test.pcap` below.
+
 ## 1. Analysis Testing
 
 Verify that Lamprey can parse a PCAP and identify protocols.

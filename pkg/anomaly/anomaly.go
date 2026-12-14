@@ -113,10 +113,34 @@ type Anomaly struct {
 	Details     map[string]interface{} `json:"details,omitempty"`
 }
 
+// SeverityForScore maps an anomaly score to a finding severity. Scores are
+// shared with the live alert pipeline so offline reports, --fail-on gates,
+// SARIF levels, and SIEM alerts agree.
+func SeverityForScore(score float64) string {
+	switch {
+	case score >= 0.8:
+		return "high"
+	case score >= 0.5:
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+// Severity returns the finding severity for this anomaly. New-connection
+// events are informational context, not threats.
+func (a *Anomaly) Severity() string {
+	if a.AnomalyType == TypeNewConnection {
+		return "info"
+	}
+	return SeverityForScore(a.Score)
+}
+
 // Summary returns a structured summary of the anomaly.
 func (a *Anomaly) Summary() map[string]interface{} {
 	return map[string]interface{}{
 		"type":        string(a.AnomalyType),
+		"severity":    a.Severity(),
 		"description": a.Description,
 		"score":       math.Round(a.Score*1000) / 1000,
 		"flow":        a.FlowKey,
@@ -168,6 +192,7 @@ type AnomalyDetector struct {
 	seenPorts       map[string]map[int]bool
 	portScanAlerted map[string]bool
 	knownFlows      map[string]bool
+	unusualAlerted  map[string]bool // flows already flagged for an unusual port
 	flowOrder       []string
 	ipToMAC         map[string]string          // ARP: IP -> last-seen MAC
 	icmpTargets     map[string]map[string]bool // ICMP echo: src -> set of dst IPs
@@ -188,6 +213,7 @@ func NewAnomalyDetector(threshold float64) *AnomalyDetector {
 		seenPorts:       make(map[string]map[int]bool),
 		portScanAlerted: make(map[string]bool),
 		knownFlows:      make(map[string]bool),
+		unusualAlerted:  make(map[string]bool),
 		ipToMAC:         make(map[string]string),
 		icmpTargets:     make(map[string]map[string]bool),
 		beacons:         newBeaconTracker(DefaultMaxTrackedFlows),
@@ -217,6 +243,7 @@ func (d *AnomalyDetector) evictOldestFlowLocked() {
 		oldest := d.flowOrder[0]
 		d.flowOrder = d.flowOrder[1:]
 		delete(d.knownFlows, oldest)
+		delete(d.unusualAlerted, oldest)
 		delete(d.sizeBaselines, oldest)
 		delete(d.volumeBaselines, oldest)
 		delete(d.timingBaselines, oldest)
@@ -256,7 +283,7 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 			}
 			d.ipToMAC[ip] = mac
 		}
-		d.Anomalies = append(d.Anomalies, results...)
+		d.appendAnomaliesLocked(results)
 		return results
 	}
 
@@ -277,7 +304,7 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 				Details:     map[string]interface{}{"target_count": len(d.icmpTargets[src])},
 			})
 		}
-		d.Anomalies = append(d.Anomalies, results...)
+		d.appendAnomaliesLocked(results)
 		return results
 	}
 
@@ -311,7 +338,8 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 	// Unusual port detection (skip server replies from well-known ports to ephemeral client ports)
 	if srcPort, dstPort, ok := packet.L4Ports(); ok {
 		isServerReply := (srcPort <= 1024 && dstPort > 1024) || (packet.TCP != nil && packet.TCP.IsSynAck())
-		if !isServerReply && !CommonPorts[dstPort] && dstPort > 1024 {
+		if !isServerReply && !CommonPorts[dstPort] && dstPort > 1024 && !d.unusualAlerted[fk] {
+			d.unusualAlerted[fk] = true // once per flow, not once per packet
 			srcIP := ""
 			dstIP := ""
 			if packet.IP != nil {
@@ -499,12 +527,8 @@ func (d *AnomalyDetector) Reset() {
 	d.seenPorts = make(map[string]map[int]bool)
 	d.portScanAlerted = make(map[string]bool)
 	d.knownFlows = make(map[string]bool)
+	d.unusualAlerted = make(map[string]bool)
 	d.flowOrder = nil
-	d.ipToMAC = make(map[string]string)
-	d.icmpTargets = make(map[string]map[string]bool)
-	if d.beacons != nil {
-		d.beacons.reset()
-	}
 	d.ipToMAC = make(map[string]string)
 	d.icmpTargets = make(map[string]map[string]bool)
 	if d.beacons != nil {

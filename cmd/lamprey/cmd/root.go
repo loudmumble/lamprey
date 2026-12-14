@@ -63,6 +63,12 @@ var rootCmd = &cobra.Command{
 					return fmt.Errorf("darkwarden: no saved SVID in %s and no --dw-token / DARKWARDEN_JOIN_TOKEN provided", svidDir)
 				}
 				trustCA := []byte(dwCA)
+				// --dw-ca accepts either a PEM file path or inline PEM text.
+				if dwCA != "" && !strings.Contains(dwCA, "-----BEGIN") {
+					if trustCA, err = os.ReadFile(dwCA); err != nil {
+						return fmt.Errorf("darkwarden: read --dw-ca: %w", err)
+					}
+				}
 				if len(trustCA) == 0 {
 					caPath := filepath.Join(resolvedDataDir, "ca.pem")
 					if trustCA, err = os.ReadFile(caPath); err != nil {
@@ -93,8 +99,10 @@ var rootCmd = &cobra.Command{
 
 // Execute runs the root command.
 func Execute() {
+	// Cobra's own error printing is silenced so each error is reported once.
+	rootCmd.SilenceErrors = true
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }
@@ -103,7 +111,7 @@ func init() {
 	rootCmd.SetVersionTemplate("lamprey version {{.Version}}\n")
 	rootCmd.PersistentFlags().StringVar(&dwURL, "dw-url", "", "Darkwarden authority HTTPS URL")
 	rootCmd.PersistentFlags().StringVar(&dwToken, "dw-token", "", "Darkwarden join token (prefer DARKWARDEN_JOIN_TOKEN env var)")
-	rootCmd.PersistentFlags().StringVar(&dwCA, "dw-ca", "", "Darkwarden CA PEM")
+	rootCmd.PersistentFlags().StringVar(&dwCA, "dw-ca", "", "Darkwarden CA: PEM file path or inline PEM")
 	rootCmd.PersistentFlags().StringVar(&marshaldURL, "marshald-url", "", "Marshald agent registry URL")
 	rootCmd.PersistentFlags().StringVar(&dataDir, "data-dir", os.Getenv("LAMPREY_DATA_DIR"), "Data directory (default ~/.lamprey)")
 }

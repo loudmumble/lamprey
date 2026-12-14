@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 
 	"github.com/loudmumble/lamprey/pkg/capture"
 	"github.com/loudmumble/lamprey/pkg/detector"
@@ -103,8 +105,8 @@ var tlsDecryptCmd = &cobra.Command{
 			decrypted++
 
 			r := connResult{
-				Client:     fmt.Sprintf("%s:%d", cs.SrcIP, cs.SrcPort),
-				Server:     fmt.Sprintf("%s:%d", cs.DstIP, cs.DstPort),
+				Client:     net.JoinHostPort(cs.SrcIP, strconv.Itoa(cs.SrcPort)),
+				Server:     net.JoinHostPort(cs.DstIP, strconv.Itoa(cs.DstPort)),
 				Version:    versionName(version),
 				SNI:        ch.SNI,
 				AppRecords: len(cliPT) + len(srvPT),

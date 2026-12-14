@@ -49,7 +49,7 @@ func buildClientHello() []byte {
 	}
 
 	// --- handshake body ---
-	body := u16b(0x0303) // legacy version TLS 1.2
+	body := u16b(0x0303)                     // legacy version TLS 1.2
 	body = append(body, make([]byte, 32)...) // random
 	body = append(body, 0x00)                // session id len 0
 	ciphers := append(append(append(u16b(0x0a0a), u16b(0x1301)...), u16b(0x1302)...), u16b(0xc02b)...)
@@ -132,7 +132,7 @@ func TestGREASEDetection(t *testing.T) {
 func TestServerHello(t *testing.T) {
 	body := u16b(0x0303)
 	body = append(body, make([]byte, 32)...)
-	body = append(body, 0x00) // session id len
+	body = append(body, 0x00)            // session id len
 	body = append(body, u16b(0x1301)...) // selected cipher
 	hs := []byte{handshakeServer}
 	hs = append(hs, byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
@@ -169,4 +169,16 @@ func splitN(s string, sep byte) []string {
 	}
 	out = append(out, s[start:])
 	return out
+}
+
+// A ClientHello cut short (first TCP segment of a multi-segment hello) must
+// not yield a partial fingerprint.
+func TestParseClientHelloTruncated(t *testing.T) {
+	full := buildClientHello()
+	if _, err := ParseClientHello(full); err != nil {
+		t.Fatalf("full hello: %v", err)
+	}
+	if _, err := ParseClientHello(full[:len(full)-3]); err != ErrTruncated {
+		t.Fatalf("truncated hello: err=%v, want ErrTruncated", err)
+	}
 }

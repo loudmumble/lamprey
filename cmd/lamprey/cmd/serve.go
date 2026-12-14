@@ -159,6 +159,12 @@ func runMCPStdio(in io.Reader, out io.Writer) error {
 		case "notifications/initialized":
 			// No response needed for notifications
 
+		case "ping":
+			// MCP liveness check: respond with an empty result.
+			if hasID {
+				writeResult(out, id, map[string]interface{}{})
+			}
+
 		default:
 			if !hasID {
 				// JSON-RPC 2.0: do not reply to unknown notifications.

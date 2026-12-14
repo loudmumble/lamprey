@@ -77,7 +77,7 @@ var scanCmd = &cobra.Command{
 			fmt.Fprintf(ew, "Loaded %d advanced rule(s) from %s\n", nr, scanSuricata)
 			for _, s := range streams {
 				meta := &scanner.PacketMeta{Proto: "tcp", SrcIP: s.SrcIP, DstIP: s.DstIP, SrcPort: s.SrcPort, DstPort: s.DstPort}
-				for _, h := range eng.ScanWithMeta(s.Data, s.FlowKey(), meta) {
+				for _, h := range eng.ScanWithMeta(s.Data, scanner.FlowBitsKey("tcp", s.SrcIP, s.SrcPort, s.DstIP, s.DstPort), meta) {
 					advHits++
 					out = append(out, map[string]interface{}{
 						"signature": h.Name, "sid": h.SID, "severity": h.Severity,
@@ -98,7 +98,7 @@ var scanCmd = &cobra.Command{
 				if p.UDP == nil && p.IP != nil {
 					proto = p.IP.ProtocolName()
 				}
-				fk := fmt.Sprintf("%s/%s:%d->%s:%d", proto, srcIP, sp, dstIP, dp)
+				fk := scanner.FlowBitsKey(proto, srcIP, sp, dstIP, dp)
 				meta := &scanner.PacketMeta{Proto: proto, SrcIP: srcIP, DstIP: dstIP, SrcPort: sp, DstPort: dp}
 				for _, h := range eng.ScanWithMeta(p.Payload, fk, meta) {
 					advHits++

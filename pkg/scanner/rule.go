@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bytes"
+	"fmt"
 	"regexp"
 	"sync"
 )
@@ -134,6 +135,19 @@ func (r *Rule) matchContentAt(payload, lowerPayload []byte, idx, prevEnd int) (i
 		searchPos = matchStart + 1
 	}
 	return 0, false
+}
+
+// FlowBitsKey returns a direction-independent flow identifier for flowbits
+// state. Suricata flowbits are per-flow (both directions share the same bits),
+// so a bit set by a client request must be visible when scanning the server's
+// response; keying by a directional 5-tuple would make isset never fire.
+func FlowBitsKey(proto, srcIP string, srcPort int, dstIP string, dstPort int) string {
+	a := fmt.Sprintf("%s|%d", srcIP, srcPort)
+	b := fmt.Sprintf("%s|%d", dstIP, dstPort)
+	if b < a {
+		a, b = b, a
+	}
+	return proto + "/" + a + "<>" + b
 }
 
 // RuleEngine evaluates advanced rules with per-flow flowbits state.

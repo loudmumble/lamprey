@@ -68,6 +68,12 @@ func (a *Attributor) loop(ctx context.Context) {
 
 // ingest records both directions of a network event in the table.
 func (a *Attributor) ingest(ne *core.NetworkEvent) {
+	// PID 0 means the sensor saw the socket but could not resolve its owner
+	// (e.g. the /proc fallback when eBPF is unavailable); recording it would
+	// label flows "proc=[0]" as if attributed to the kernel.
+	if ne.PID == 0 {
+		return
+	}
 	p := Proc{PID: ne.PID, Comm: ne.Comm, UID: ne.UID}
 	k1 := flowKey(ne.SAddr, ne.SPort, ne.DAddr, ne.DPort)
 	k2 := flowKey(ne.DAddr, ne.DPort, ne.SAddr, ne.SPort)

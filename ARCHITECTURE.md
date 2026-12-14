@@ -45,7 +45,7 @@ Lamprey is a high-performance network analysis engine and IDS written in pure Go
 
 ## Data Flow
 
-1. **Ingress**: Packets arrive via PCAP file or (future) live interface.
+1. **Ingress**: Packets arrive via PCAP/PCAPNG file or a live interface (Linux AF_PACKET).
 2. **Parsing**: `capture` extracts layer 2-4 headers and payload.
 3. **Dissection**: `dissector` identifies the application protocol.
 4. **Inspection**: `detector` scans for secrets; `anomaly` updates flow stats.
