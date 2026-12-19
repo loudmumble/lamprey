@@ -270,3 +270,32 @@ func TestFindingSummary(t *testing.T) {
 		t.Errorf("expected truncated value_hint, got %q", hint)
 	}
 }
+
+func TestCleartextProtocolLogins(t *testing.T) {
+	d := NewCredentialDetector(false)
+	cases := map[string]string{
+		"ftp/pop3":        "USER alice\r\nPASS Tr0ub4dor&3\r\n",
+		"imap login":      "a001 LOGIN alice \"hunter2!\"\r\n",
+		"smtp auth plain": "AUTH PLAIN AGFsaWNlAGh1bnRlcjI=\r\n",
+		"imap auth plain": "a002 AUTHENTICATE PLAIN AGFsaWNlAGh1bnRlcjI=\r\n",
+	}
+	for name, payload := range cases {
+		found := false
+		for _, f := range d.ScanPayload([]byte(payload)) {
+			if f.CredentialType == TypePassword {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: expected a password finding in %q", name, payload)
+		}
+	}
+	// Prose that merely mentions the commands must not match.
+	for _, benign := range []string{"Please pass the salt", "the LOGIN page is at /login", "we use AUTH PLAIN in tests"} {
+		for _, f := range d.ScanPayload([]byte(benign)) {
+			if f.CredentialType == TypePassword {
+				t.Errorf("false positive on %q: %+v", benign, f)
+			}
+		}
+	}
+}
