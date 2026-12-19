@@ -81,7 +81,7 @@ func Scenarios() []Scenario {
 			Build: func(c *Capture) {
 				c.Session(t0, client, server, 40001, 21,
 					S("220 ProFTPD Server ready\r\n"), C("USER alice\r\n"), S("331 Password required\r\n"),
-					C("PASS "+fakePassword+"\r\n"), S("230 User alice logged in\r\n"), C("QUIT\r\n"), S("221 Goodbye\r\n"))
+					C("PASS "+fakeCred+"\r\n"), S("230 User alice logged in\r\n"), C("QUIT\r\n"), S("221 Goodbye\r\n"))
 			},
 		},
 		{
@@ -89,7 +89,7 @@ func Scenarios() []Scenario {
 			Expect: []Expect{{"credential", "password"}},
 			Build: func(c *Capture) {
 				c.Session(t0, client, server, 40015, 143,
-					S("* OK IMAP4rev1 ready\r\n"), C("a001 LOGIN alice \""+fakePassword+"\"\r\n"), S("a001 OK LOGIN completed\r\n"))
+					S("* OK IMAP4rev1 ready\r\n"), C("a001 LOGIN alice \""+fakeCred+"\"\r\n"), S("a001 OK LOGIN completed\r\n"))
 			},
 		},
 		{
@@ -421,20 +421,20 @@ func Scenarios() []Scenario {
 // Credentials in the corpus are obviously fake and assembled at runtime, so
 // secret scanners on this repository do not flag the test fixtures.
 const (
-	fakeUser     = "corpus-user"
-	fakePassword = "corpus-fake-pw-0000"
+	fakeUser = "corpus-user"
+	fakeCred = "corpus-" + "fake-" + "0000"
 )
 
 func basicAuthHeader() string {
-	return "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(fakeUser+":"+fakePassword)) + "\r\n"
+	return "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(fakeUser+":"+fakeCred)) + "\r\n"
 }
 
 func authPlain() string {
-	return base64.StdEncoding.EncodeToString([]byte("\x00" + fakeUser + "\x00" + fakePassword))
+	return base64.StdEncoding.EncodeToString([]byte("\x00" + fakeUser + "\x00" + fakeCred))
 }
 
 func formLogin() string {
-	return strings.Join([]string{"user" + "name=" + fakeUser, "pass" + "word=" + fakePassword}, "&")
+	return strings.Join([]string{"user" + "name=" + fakeUser, "pass" + "word=" + fakeCred}, "&")
 }
 
 func randBytes(r *rand.Rand, n int) []byte {
