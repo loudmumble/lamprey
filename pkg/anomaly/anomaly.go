@@ -6,6 +6,7 @@ package anomaly
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"sync"
 
 	"github.com/loudmumble/lamprey/pkg/capture"
@@ -127,10 +128,17 @@ func SeverityForScore(score float64) string {
 	}
 }
 
-// Severity returns the finding severity for this anomaly. New-connection
-// events are informational context, not threats.
+// Severity returns the finding severity for this anomaly.
+//
+// New connections, non-standard ports and per-flow statistical deviations
+// (packet size, volume, timing) are context for an analyst, not evidence of an
+// attack: a normal file download or SSH session trips them routinely. They are
+// reported as "info" so they stay visible without driving --fail-on gates,
+// SARIF warnings or SIEM alerts. Behavioural detections (port scan, ARP
+// spoofing, ICMP sweep, beaconing) keep their score-based severity.
 func (a *Anomaly) Severity() string {
-	if a.AnomalyType == TypeNewConnection {
+	switch a.AnomalyType {
+	case TypeNewConnection, TypeUnusualPort, TypePayloadSize, TypeVolumeSpike, TypeTimingAnomaly:
 		return "info"
 	}
 	return SeverityForScore(a.Score)
@@ -197,7 +205,11 @@ type AnomalyDetector struct {
 	ipToMAC         map[string]string          // ARP: IP -> last-seen MAC
 	icmpTargets     map[string]map[string]bool // ICMP echo: src -> set of dst IPs
 	beacons         *beaconTracker
-	mu              sync.Mutex
+	// listeners holds "ip:port" endpoints seen answering a SYN with SYN-ACK,
+	// so replies from services on high ports (8080, 8443, ...) are not
+	// mistaken for clients probing ephemeral ports.
+	listeners map[string]bool
+	mu        sync.Mutex
 }
 
 // NewAnomalyDetector creates a new detector with the given threshold.
@@ -217,7 +229,40 @@ func NewAnomalyDetector(threshold float64) *AnomalyDetector {
 		ipToMAC:         make(map[string]string),
 		icmpTargets:     make(map[string]map[string]bool),
 		beacons:         newBeaconTracker(DefaultMaxTrackedFlows),
+		listeners:       make(map[string]bool),
 	}
+}
+
+// noteListener records the source of a SYN-ACK as a listening service.
+// Caller holds d.mu.
+func (d *AnomalyDetector) noteListener(packet *capture.ParsedPacket) {
+	if packet.TCP == nil || packet.IP == nil || !packet.TCP.IsSynAck() {
+		return
+	}
+	if d.listeners == nil {
+		d.listeners = make(map[string]bool)
+	}
+	if len(d.listeners) >= DefaultMaxTrackedFlows {
+		for k := range d.listeners {
+			delete(d.listeners, k)
+			break
+		}
+	}
+	d.listeners[packet.IP.SrcIP+"|"+strconv.Itoa(packet.TCP.SrcPort)] = true
+}
+
+// isServerReply reports whether packet travels from a service back to its
+// client: a SYN-ACK, a packet from an endpoint seen answering a handshake, or
+// (when the handshake was not captured) a well-known port talking to an
+// ephemeral one. Caller holds d.mu.
+func (d *AnomalyDetector) isServerReply(packet *capture.ParsedPacket, srcPort, dstPort int) bool {
+	if packet.TCP != nil && packet.TCP.IsSynAck() {
+		return true
+	}
+	if packet.IP != nil && d.listeners[packet.IP.SrcIP+"|"+strconv.Itoa(srcPort)] {
+		return true
+	}
+	return srcPort <= 1024 && dstPort > 1024
 }
 
 func (d *AnomalyDetector) appendAnomaliesLocked(results []*Anomaly) {
@@ -266,6 +311,7 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 	defer d.mu.Unlock()
 
 	var results []*Anomaly
+	d.noteListener(packet)
 
 	// ARP spoofing: an IP suddenly mapping to a different MAC.
 	if packet.ARP != nil {
@@ -337,7 +383,7 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 
 	// Unusual port detection (skip server replies from well-known ports to ephemeral client ports)
 	if srcPort, dstPort, ok := packet.L4Ports(); ok {
-		isServerReply := (srcPort <= 1024 && dstPort > 1024) || (packet.TCP != nil && packet.TCP.IsSynAck())
+		isServerReply := d.isServerReply(packet, srcPort, dstPort)
 		if !isServerReply && !CommonPorts[dstPort] && dstPort > 1024 && !d.unusualAlerted[fk] {
 			d.unusualAlerted[fk] = true // once per flow, not once per packet
 			srcIP := ""
@@ -448,7 +494,7 @@ func (d *AnomalyDetector) Analyze(packet *capture.ParsedPacket) []*Anomaly {
 
 	// Port scan detection (skip server replies; emit once per source crossing >20 ports)
 	if srcPort, dstPort, ok := packet.L4Ports(); ok && packet.IP != nil {
-		isServerReply := (srcPort <= 1024 && dstPort > 1024) || (packet.TCP != nil && packet.TCP.IsSynAck())
+		isServerReply := d.isServerReply(packet, srcPort, dstPort)
 		if !isServerReply {
 			srcKey := packet.IP.SrcIP
 			if _, ok := d.seenPorts[srcKey]; !ok {
@@ -531,6 +577,7 @@ func (d *AnomalyDetector) Reset() {
 	d.flowOrder = nil
 	d.ipToMAC = make(map[string]string)
 	d.icmpTargets = make(map[string]map[string]bool)
+	d.listeners = make(map[string]bool)
 	if d.beacons != nil {
 		d.beacons.reset()
 	}
