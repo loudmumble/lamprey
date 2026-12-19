@@ -55,7 +55,51 @@ func TestReassemblyMaxStreamsBound(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		r.AddPacket(makeTCPPkt(fmt.Sprintf("10.0.0.%d", i+1), "10.0.0.254", 1000+i, 80, 1, capture.TCPAck, "x"))
 	}
-	if got := len(r.Streams()); got != 5 {
-		t.Errorf("expected 5 bounded streams, got %d", got)
+	// At most MaxStreams live half-streams plus MaxStreams evicted-but-not-yet-
+	// flushed streams are retained; everything beyond that is dropped and counted.
+	if got := r.Len(); got != 5 {
+		t.Errorf("expected 5 live streams, got %d", got)
+	}
+	if got := len(r.Streams()); got != 10 {
+		t.Errorf("expected 10 retained streams (5 live + 5 evicted), got %d", got)
+	}
+	if got := r.Dropped(); got != 10 {
+		t.Errorf("expected 10 dropped streams, got %d", got)
+	}
+}
+
+// Evicted streams must be handed to the next flush instead of silently lost,
+// so a caller that flushes regularly never loses data to the stream cap.
+func TestReassemblyEvictedStreamsAreFlushed(t *testing.T) {
+	r := New()
+	r.MaxStreams = 2
+	var got []*ReassembledStream
+	for i := 0; i < 6; i++ {
+		r.AddPacket(makeTCPPkt(fmt.Sprintf("10.0.1.%d", i+1), "10.0.0.254", 2000+i, 80, 1, capture.TCPAck, "data"))
+		got = append(got, r.FlushIdle(1e9, 1e12)...) // drains pending only
+	}
+	got = append(got, r.FlushAll()...)
+	if len(got) != 6 {
+		t.Fatalf("expected all 6 streams to be delivered, got %d", len(got))
+	}
+	if r.Dropped() != 0 {
+		t.Fatalf("expected no drops when flushing regularly, got %d", r.Dropped())
+	}
+}
+
+func TestReassemblyFlushIdleKeepsRecentAndClosedStreams(t *testing.T) {
+	r := New()
+	old := makeTCPPkt("10.0.2.1", "10.0.0.254", 3000, 80, 1, capture.TCPAck, "old")
+	old.Timestamp = 100
+	recent := makeTCPPkt("10.0.2.2", "10.0.0.254", 3001, 80, 1, capture.TCPAck|capture.TCPFin, "new")
+	recent.Timestamp = 290
+	r.AddPacket(old)
+	r.AddPacket(recent)
+	flushed := r.FlushIdle(300, 120)
+	if len(flushed) != 1 || string(flushed[0].Data) != "old" {
+		t.Fatalf("expected only the idle stream to flush, got %+v", flushed)
+	}
+	if r.Len() != 1 {
+		t.Fatalf("recently closed stream should stay buffered, have %d", r.Len())
 	}
 }

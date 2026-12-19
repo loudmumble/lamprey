@@ -10,7 +10,6 @@ import (
 
 	"github.com/loudmumble/lamprey/pkg/alert"
 	"github.com/loudmumble/lamprey/pkg/capture"
-	"github.com/loudmumble/lamprey/pkg/carve"
 	"github.com/loudmumble/lamprey/pkg/detector"
 	"github.com/loudmumble/lamprey/pkg/flow"
 	"github.com/loudmumble/lamprey/pkg/httpx"
@@ -209,15 +208,6 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-// carveFromStreams extracts HTTP artifacts from reassembled streams into dir.
-func carveFromStreams(streams []*reassembly.ReassembledStream, dir string) ([]string, error) {
-	var all []carve.File
-	for _, s := range streams {
-		all = append(all, carve.CarveHTTP(s.Data, 0)...)
-	}
-	return carve.WriteFiles(dir, all)
 }
 
 // httpTxn is a reportable HTTP transaction.

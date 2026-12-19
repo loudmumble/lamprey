@@ -71,6 +71,12 @@ type StreamReassembler struct {
 	MaxStreams     int
 	halves         map[string]*halfStream
 	order          []string // preserve first-seen order for deterministic output
+	// pending holds streams assembled when they were evicted to make room
+	// for new ones; the next flush (or Streams) returns them instead of the
+	// data being silently discarded. Bounded by MaxStreams; beyond that the
+	// evicted stream is dropped and counted in dropped.
+	pending []*ReassembledStream
+	dropped int
 }
 
 // New creates a StreamReassembler with default limits.
@@ -101,6 +107,15 @@ func (r *StreamReassembler) AddPacket(p *capture.ParsedPacket) {
 		if len(r.halves) >= maxStreams && len(r.order) > 0 {
 			oldest := r.order[0]
 			r.order = r.order[1:]
+			if old := r.halves[oldest]; old != nil {
+				if rs := old.assemble(); rs != nil {
+					if len(r.pending) < maxStreams {
+						r.pending = append(r.pending, rs)
+					} else {
+						r.dropped++
+					}
+				}
+			}
 			delete(r.halves, oldest)
 		}
 		h = &halfStream{
@@ -165,7 +180,7 @@ func (r *StreamReassembler) Streams() []*ReassembledStream {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	var out []*ReassembledStream
+	out := append([]*ReassembledStream(nil), r.pending...)
 	for _, key := range r.order {
 		h := r.halves[key]
 		if h == nil {
@@ -246,6 +261,23 @@ func (r *StreamReassembler) Reset() {
 	defer r.mu.Unlock()
 	r.halves = make(map[string]*halfStream)
 	r.order = nil
+	r.pending = nil
+	r.dropped = 0
+}
+
+// takePending returns and clears streams assembled on eviction. Caller holds mu.
+func (r *StreamReassembler) takePending() []*ReassembledStream {
+	p := r.pending
+	r.pending = nil
+	return p
+}
+
+// Dropped reports how many evicted streams were discarded because the
+// pending buffer was full (no flush was called for a long time).
+func (r *StreamReassembler) Dropped() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.dropped
 }
 
 // FlushReady assembles and removes any half-stream that has closed (FIN/RST),
@@ -255,7 +287,7 @@ func (r *StreamReassembler) FlushReady(now float64, idleTimeout float64, flushBy
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	var flushed []*ReassembledStream
+	flushed := r.takePending()
 	kept := r.order[:0]
 	for _, key := range r.order {
 		h := r.halves[key]
@@ -278,12 +310,59 @@ func (r *StreamReassembler) FlushReady(now float64, idleTimeout float64, flushBy
 	return flushed
 }
 
+// FlushIdle assembles and removes every half-stream whose last segment is at
+// least idleTimeout seconds older than now. Unlike FlushReady it does not flush
+// on FIN/RST, so retransmissions that arrive just after a close are still
+// merged into the same stream instead of being reported a second time.
+// Designed for bounded-memory offline analysis of large captures.
+func (r *StreamReassembler) FlushIdle(now float64, idleTimeout float64) []*ReassembledStream {
+	if idleTimeout <= 0 || now <= 0 {
+		return nil
+	}
+	return r.flushWhere(func(h *halfStream) bool {
+		return h.lastSeen > 0 && now-h.lastSeen >= idleTimeout
+	})
+}
+
+// flushWhere assembles and removes every half-stream for which ready
+// returns true, preserving first-seen order.
+func (r *StreamReassembler) flushWhere(ready func(h *halfStream) bool) []*ReassembledStream {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	flushed := r.takePending()
+	kept := r.order[:0]
+	for _, key := range r.order {
+		h := r.halves[key]
+		if h == nil {
+			continue
+		}
+		if !ready(h) {
+			kept = append(kept, key)
+			continue
+		}
+		delete(r.halves, key)
+		if rs := h.assemble(); rs != nil {
+			flushed = append(flushed, rs)
+		}
+	}
+	r.order = kept
+	return flushed
+}
+
+// Len reports how many half-streams are currently buffered.
+func (r *StreamReassembler) Len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.halves)
+}
+
 // FlushAll assembles and removes all currently buffered half-streams.
 func (r *StreamReassembler) FlushAll() []*ReassembledStream {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	var flushed []*ReassembledStream
+	flushed := r.takePending()
 	for _, key := range r.order {
 		if h := r.halves[key]; h != nil {
 			if rs := h.assemble(); rs != nil {

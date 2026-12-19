@@ -9,6 +9,7 @@ import (
 	"github.com/loudmumble/lamprey/pkg/alert"
 	"github.com/loudmumble/lamprey/pkg/anomaly"
 	"github.com/loudmumble/lamprey/pkg/capture"
+	"github.com/loudmumble/lamprey/pkg/carve"
 	"github.com/loudmumble/lamprey/pkg/config"
 	"github.com/loudmumble/lamprey/pkg/detector"
 	"github.com/loudmumble/lamprey/pkg/dissector"
@@ -177,13 +178,14 @@ var analyzeCmd = &cobra.Command{
 		ti := target.NewTargetIdentifier()
 
 		var (
-			dissections  []map[string]interface{}
-			credItems    []reporter.SummaryItem
-			anomalyItems []reporter.SummaryItem
-			dnsItems     []reporter.SummaryItem
-			idsItems     []reporter.SummaryItem
-			iocItems     []reporter.SummaryItem
-			tlsItems     []reporter.SummaryItem
+			dissectedPackets int
+			dissProtoCounts  = map[string]int{}
+			credItems        []reporter.SummaryItem
+			anomalyItems     []reporter.SummaryItem
+			dnsItems         []reporter.SummaryItem
+			idsItems         []reporter.SummaryItem
+			iocItems         []reporter.SummaryItem
+			tlsItems         []reporter.SummaryItem
 		)
 		seenIOC := map[string]bool{}
 		addIOC := func(m ioc.Match) {
@@ -238,6 +240,71 @@ var analyzeCmd = &cobra.Command{
 		totalPackets := 0
 		var firstTS, lastTS float64
 
+		// Stream-level analysis runs on each reassembled TCP stream as soon as
+		// it goes idle (by capture time), so only active streams are buffered.
+		var (
+			tlsCertItems []reporter.SummaryItem
+			httpItems    []reporter.SummaryItem
+			carved       []carve.File
+			carvedBytes  int
+			httpDet      *detector.CredentialDetector
+		)
+		if analyzeHTTP && analyzeCredentials {
+			httpDet = detector.NewCredentialDetector(true)
+		}
+		handleStreams := func(streams []*reassembly.ReassembledStream) {
+			if len(streams) == 0 {
+				return
+			}
+			if det != nil && analyzeReassemble {
+				for _, s := range streams {
+					for _, f := range det.ScanPayload(s.Data) {
+						f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+						f.SrcPort, f.DstPort = s.SrcPort, s.DstPort
+						credItems = append(credItems, f)
+					}
+				}
+			}
+			if analyzeTLS {
+				for _, s := range streams {
+					if tls.IsHandshake(s.Data) {
+						if ch, err := tls.ParseClientHello(s.Data); err == nil {
+							addTLS(ch, s.SrcIP, s.DstIP, s.DstPort)
+						}
+					}
+				}
+			}
+			if idsScanner != nil {
+				for _, s := range streams {
+					for _, f := range idsScanner.ScanPayload(s.Data) {
+						f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
+						ff := f
+						idsItems = append(idsItems, &ff)
+					}
+				}
+			}
+			if analyzeTLS {
+				tlsCertItems = append(tlsCertItems, collectTLSCerts(streams)...)
+			}
+			if analyzeHTTP {
+				txns, hcreds, hids := collectHTTP(streams, httpDet, idsScanner)
+				httpItems = append(httpItems, txns...)
+				credItems = append(credItems, hcreds...)
+				idsItems = append(idsItems, hids...)
+			}
+			if analyzeCarveDir != "" {
+				for _, s := range streams {
+					for _, f := range carve.CarveHTTP(s.Data, 0) {
+						if len(carved) >= carve.DefaultMaxTotalFiles || carvedBytes+len(f.Data) > carve.DefaultMaxTotalBytes {
+							continue
+						}
+						carved = append(carved, f)
+						carvedBytes += len(f.Data)
+					}
+				}
+			}
+		}
+
 		processChunk := func(chunk []*capture.ParsedPacket) {
 			if len(chunk) == 0 {
 				return
@@ -249,12 +316,13 @@ var analyzeCmd = &cobra.Command{
 				dissResults = diss.DissectMany(chunk)
 			}
 			for i, d := range dissResults {
-				s := d.Summary()
-				dissections = append(dissections, s)
-				if analyzeRollups {
-					if proto, ok := s["protocol"].(string); ok && proto != "" {
-						protoCounts[proto]++
-					}
+				// Only the protocol breakdown is reported, so count instead of
+				// retaining one summary map per packet (memory stays flat).
+				dissectedPackets++
+				proto := string(d.Protocol)
+				dissProtoCounts[proto]++
+				if analyzeRollups && proto != "" {
+					protoCounts[proto]++
 				}
 				p := chunk[i]
 				if re != nil {
@@ -351,6 +419,9 @@ var analyzeCmd = &cobra.Command{
 					}
 				}
 			}
+			if re != nil {
+				handleStreams(re.FlushIdle(chunk[len(chunk)-1].Timestamp, streamIdleTimeout))
+			}
 		}
 
 		cap := capture.NewPacketCapture()
@@ -389,52 +460,11 @@ var analyzeCmd = &cobra.Command{
 
 		fmt.Fprintf(ew, "Loaded %d packets from %s\n", totalPackets, pcapPath)
 
-		// Stream-level analysis on reassembled TCP streams.
-		var streams []*reassembly.ReassembledStream
 		if re != nil {
-			streams = re.Streams()
-		}
-		if det != nil && analyzeReassemble {
-			for _, s := range streams {
-				for _, f := range det.ScanPayload(s.Data) {
-					f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
-					f.SrcPort, f.DstPort = s.SrcPort, s.DstPort
-					credItems = append(credItems, f)
-				}
+			handleStreams(re.FlushAll())
+			if n := re.Dropped(); n > 0 {
+				fmt.Fprintf(ew, "Warning: %d TCP stream(s) were dropped by the reassembly limit and not analysed at stream level\n", n)
 			}
-		}
-		if analyzeTLS {
-			for _, s := range streams {
-				if tls.IsHandshake(s.Data) {
-					if ch, err := tls.ParseClientHello(s.Data); err == nil {
-						addTLS(ch, s.SrcIP, s.DstIP, s.DstPort)
-					}
-				}
-			}
-		}
-		if idsScanner != nil {
-			for _, s := range streams {
-				for _, f := range idsScanner.ScanPayload(s.Data) {
-					f.SrcIP, f.DstIP = s.SrcIP, s.DstIP
-					ff := f
-					idsItems = append(idsItems, &ff)
-				}
-			}
-		}
-		var tlsCertItems []reporter.SummaryItem
-		if analyzeTLS {
-			tlsCertItems = collectTLSCerts(streams)
-		}
-		var httpItems []reporter.SummaryItem
-		if analyzeHTTP && len(streams) > 0 {
-			var det2 *detector.CredentialDetector
-			if analyzeCredentials {
-				det2 = detector.NewCredentialDetector(true)
-			}
-			txns, hcreds, hids := collectHTTP(streams, det2, idsScanner)
-			httpItems = txns
-			credItems = append(credItems, hcreds...)
-			idsItems = append(idsItems, hids...)
 		}
 
 		// Match TLS JA3/JA4 fingerprints against IOC feed.
@@ -518,22 +548,23 @@ var analyzeCmd = &cobra.Command{
 		}
 
 		report := rep.BuildReport(reporter.BuildReportOpts{
-			Dissections: dissections,
-			Credentials: credItems,
-			Anomalies:   anomalyItems,
-			DNSThreats:  dnsItems,
-			TLSInfo:     tlsItems,
-			Signatures:  idsItems,
-			Flows:       flowItems,
-			IOCMatches:  iocItems,
-			Enrichment:  enrichItems,
-			HTTPTxns:    httpItems,
-			TLSCerts:    tlsCertItems,
-			Rollups:     rollupItems,
-			MLAnomalies: mlItems,
-			Hosts:       hostItems,
-			PacketCount: totalPackets,
-			Duration:    duration,
+			ProtocolCounts:   dissProtoCounts,
+			DissectedPackets: dissectedPackets,
+			Credentials:      credItems,
+			Anomalies:        anomalyItems,
+			DNSThreats:       dnsItems,
+			TLSInfo:          tlsItems,
+			Signatures:       idsItems,
+			Flows:            flowItems,
+			IOCMatches:       iocItems,
+			Enrichment:       enrichItems,
+			HTTPTxns:         httpItems,
+			TLSCerts:         tlsCertItems,
+			Rollups:          rollupItems,
+			MLAnomalies:      mlItems,
+			Hosts:            hostItems,
+			PacketCount:      totalPackets,
+			Duration:         duration,
 		})
 		rendered := rep.Render(report)
 		if analyzeOutput != "" {
@@ -569,7 +600,7 @@ var analyzeCmd = &cobra.Command{
 
 		// Optional: carve HTTP artifacts from reassembled streams.
 		if analyzeCarveDir != "" {
-			paths, err := carveFromStreams(streams, analyzeCarveDir)
+			paths, err := carve.WriteFiles(analyzeCarveDir, carved)
 			if err != nil {
 				return fmt.Errorf("carve: %w", err)
 			}
@@ -601,6 +632,12 @@ var analyzeCmd = &cobra.Command{
 }
 
 // countAtOrAbove counts report findings whose severity rank >= threshold.
+// streamIdleTimeout is how long (in capture time, seconds) a TCP half-stream
+// may go without a new segment before analyze flushes and analyses it. Long
+// enough to absorb retransmissions after FIN; short enough that memory tracks
+// the number of concurrently active connections, not the capture size.
+const streamIdleTimeout = 120.0
+
 func countAtOrAbove(report *reporter.TrafficReport, threshold int) int {
 	count := 0
 	for _, s := range report.Sections {
