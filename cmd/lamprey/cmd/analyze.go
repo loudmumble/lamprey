@@ -695,7 +695,7 @@ func init() {
 	analyzeCmd.Flags().IntVar(&analyzeWorkers, "workers", 1, "Concurrent dissection workers (>1 enables the parallel pipeline)")
 	analyzeCmd.Flags().BoolVar(&analyzeHTTP, "http", true, "Extract HTTP transactions and scan decoded (chunked/gzip) bodies")
 	analyzeCmd.Flags().BoolVar(&analyzeRollups, "rollups", true, "Include top-N talkers/ports/protocols summary")
-	analyzeCmd.Flags().BoolVar(&analyzeML, "ml", false, "Score flows with an Isolation Forest (ML anomaly detection)")
+	analyzeCmd.Flags().BoolVar(&analyzeML, "ml", false, "Experimental: score flows with an Isolation Forest (unreliable on small captures)")
 	analyzeCmd.Flags().StringVar(&analyzeFilter, "filter", "", "Pre-filter packets (e.g. \"tcp and port 443\")")
 	analyzeCmd.Flags().IntVar(&analyzeLimit, "limit", 0, "Analyze only the first N packets (0 = all)")
 	analyzeCmd.Flags().StringVarP(&analyzeOutput, "output", "o", "", "Write the report to a file instead of stdout")

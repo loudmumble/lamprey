@@ -325,8 +325,12 @@ type mlRow struct{ m map[string]interface{} }
 
 func (r mlRow) Summary() map[string]interface{} { return r.m }
 
+// minMLFlows is the smallest number of flows the Isolation Forest is run on.
+// Below this, the "top N" outliers are mostly ordinary flows.
+const minMLFlows = 50
+
 func collectMLAnomaliesFromFlows(flows []*flow.Flow, topN int) []reporter.SummaryItem {
-	if len(flows) < 8 { // too few samples for meaningful unsupervised scoring
+	if len(flows) < minMLFlows { // too few samples for meaningful unsupervised scoring
 		return nil
 	}
 	data := make([][]float64, len(flows))
@@ -342,11 +346,12 @@ func collectMLAnomaliesFromFlows(flows []*flow.Flow, topN int) []reporter.Summar
 			continue // only report genuinely anomalous flows
 		}
 		f := flows[s.Index]
-		sev := "low"
+		// A statistical outlier is a lead, not a detection: cap severity at
+		// "low" so experimental ML scoring never trips --fail-on medium/high
+		// or reaches a SIEM as a high-severity alert.
+		sev := "info"
 		if s.Score >= 0.7 {
-			sev = "high"
-		} else if s.Score >= 0.6 {
-			sev = "medium"
+			sev = "low"
 		}
 		items = append(items, mlRow{map[string]interface{}{
 			"flow":     fmt.Sprintf("%s:%d->%s:%d", f.SrcIP, f.SrcPort, f.DstIP, f.DstPort),
