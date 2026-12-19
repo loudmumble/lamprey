@@ -52,6 +52,7 @@ func TestReassemblySeqWraparound(t *testing.T) {
 func TestReassemblyMaxStreamsBound(t *testing.T) {
 	r := New()
 	r.MaxStreams = 5
+	r.KeepEvicted = true
 	for i := 0; i < 20; i++ {
 		r.AddPacket(makeTCPPkt(fmt.Sprintf("10.0.0.%d", i+1), "10.0.0.254", 1000+i, 80, 1, capture.TCPAck, "x"))
 	}
@@ -73,6 +74,7 @@ func TestReassemblyMaxStreamsBound(t *testing.T) {
 func TestReassemblyEvictedStreamsAreFlushed(t *testing.T) {
 	r := New()
 	r.MaxStreams = 2
+	r.KeepEvicted = true
 	var got []*ReassembledStream
 	for i := 0; i < 6; i++ {
 		r.AddPacket(makeTCPPkt(fmt.Sprintf("10.0.1.%d", i+1), "10.0.0.254", 2000+i, 80, 1, capture.TCPAck, "data"))
@@ -101,5 +103,21 @@ func TestReassemblyFlushIdleKeepsRecentAndClosedStreams(t *testing.T) {
 	}
 	if r.Len() != 1 {
 		t.Fatalf("recently closed stream should stay buffered, have %d", r.Len())
+	}
+}
+
+// Without KeepEvicted the reassembler keeps its old behaviour (evicted data is
+// discarded, nothing extra is retained) but now counts what it dropped.
+func TestReassemblyEvictionWithoutKeepIsCountedNotRetained(t *testing.T) {
+	r := New()
+	r.MaxStreams = 3
+	for i := 0; i < 10; i++ {
+		r.AddPacket(makeTCPPkt(fmt.Sprintf("10.0.3.%d", i+1), "10.0.0.254", 4000+i, 80, 1, capture.TCPAck, "x"))
+	}
+	if got := len(r.Streams()); got != 3 {
+		t.Fatalf("expected only 3 live streams retained, got %d", got)
+	}
+	if got := r.Dropped(); got != 7 {
+		t.Fatalf("expected 7 dropped streams, got %d", got)
 	}
 }

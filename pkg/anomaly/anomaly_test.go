@@ -329,7 +329,6 @@ func TestUnusualPortOncePerFlowAndSeverity(t *testing.T) {
 	}
 }
 
-
 func tcpPkt(ts float64, src, dst string, sport, dport int, flags int) *capture.ParsedPacket {
 	return &capture.ParsedPacket{
 		Timestamp: ts,
@@ -401,5 +400,24 @@ func TestStatisticalDeviationsAreInformational(t *testing.T) {
 		if got := a.Severity(); got != "high" {
 			t.Errorf("%s severity = %s, want high", typ, got)
 		}
+	}
+}
+
+// A host that runs a high-port service must still be caught when it scans
+// another host, and its TCP listener state must not affect UDP accounting.
+func TestServerThatScansIsStillDetected(t *testing.T) {
+	d := NewAnomalyDetector(2.0)
+	d.Analyze(tcpPkt(999, "10.0.0.5", "10.0.0.80", 41000, 8080, capture.TCPSyn))
+	d.Analyze(tcpPkt(999.001, "10.0.0.80", "10.0.0.5", 8080, 41000, capture.TCPSyn|capture.TCPAck))
+	found := false
+	for p := 1; p <= 30; p++ {
+		for _, a := range d.Analyze(tcpPkt(float64(1000+p), "10.0.0.80", "10.0.0.99", 8080, p, capture.TCPSyn)) {
+			if a.AnomalyType == TypePortScan {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("scan from a host that also serves :8080 was not detected")
 	}
 }

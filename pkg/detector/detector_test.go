@@ -276,6 +276,7 @@ func TestCleartextProtocolLogins(t *testing.T) {
 	cases := map[string]string{
 		"ftp/pop3":        "USER alice\r\nPASS Tr0ub4dor&3\r\n",
 		"imap login":      "a001 LOGIN alice \"hunter2!\"\r\n",
+		"imap alpha tag":  "A LOGIN alice secret123\r\n",
 		"smtp auth plain": "AUTH PLAIN AGFsaWNlAGh1bnRlcjI=\r\n",
 		"imap auth plain": "a002 AUTHENTICATE PLAIN AGFsaWNlAGh1bnRlcjI=\r\n",
 	}
@@ -296,6 +297,18 @@ func TestCleartextProtocolLogins(t *testing.T) {
 			if f.CredentialType == TypePassword {
 				t.Errorf("false positive on %q: %+v", benign, f)
 			}
+		}
+	}
+}
+
+// A long password must be redacted in full: no characters past a capture
+// length cap may leak into the context window.
+func TestLongCleartextPasswordFullyRedacted(t *testing.T) {
+	d := NewCredentialDetector(true)
+	secret := strings.Repeat("A", 128) + strings.Repeat("B", 20)
+	for _, f := range d.ScanPayload([]byte("PASS " + secret + "\r\n")) {
+		if strings.Contains(f.Context, "BBBB") || strings.Contains(f.MatchedValue, "BBBB") {
+			t.Fatalf("unredacted password tail leaked: %+v", f)
 		}
 	}
 }

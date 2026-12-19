@@ -126,7 +126,8 @@ func Scenarios() []Scenario {
 			Args:   []string{"--reassemble"},
 			Build: func(c *Capture) {
 				req := httpGet("intranet.local", "/admin", basicAuthHeader())
-				split := strings.Index(req, "Basic ") + 10
+				// Split inside the "Basic" keyword so neither segment matches on its own.
+				split := strings.Index(req, "Basic ") + 2
 				c.Session(t0, client, server, 40004, 80, Msg{Data: []byte(req), SplitAt: split}, S(httpOK("text/html", htmlPage)))
 			},
 		},

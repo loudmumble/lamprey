@@ -216,3 +216,38 @@ func summarizeNoise(evs []alert.Event) string {
 	}
 	return strings.Join(parts, ", ")
 }
+
+// --stream-idle trades memory for continuity: with the default, a signature
+// split across a silence longer than the idle timeout is missed; with 0 the
+// whole stream is kept and the signature is found.
+func TestStreamIdleTradeoff(t *testing.T) {
+	c := &corpus.Capture{}
+	cl, sv := "192.168.60.10", "192.168.60.20"
+	c.TCP(1000, cl, sv, 40100, 80, 100, 0, corpus.SYN, nil)
+	c.TCP(1000.001, sv, cl, 80, 40100, 900, 101, corpus.SYN|corpus.ACK, nil)
+	c.TCP(1000.002, cl, sv, 40100, 80, 101, 901, corpus.ACK, nil)
+	first := []byte("GET / HTTP/1.1\r\nX: ${jn")
+	c.TCP(1000.003, cl, sv, 40100, 80, 101, 901, corpus.PSH|corpus.ACK, first)
+	// Unrelated traffic so chunk boundaries fall inside the silence.
+	for i := 0; i < 5000; i++ {
+		c.UDP(1001+float64(i)*0.05, "192.168.60.30", "192.168.60.2", 50000, 53, corpus.DNSQuery(uint16(i), "example.org", 1))
+	}
+	c.TCP(1400, cl, sv, 40100, 80, 101+uint32(len(first)), 901, corpus.PSH|corpus.ACK, []byte("di:ldap://x/a}\r\n\r\n"))
+	path := filepath.Join(t.TempDir(), "split.pcap")
+	if err := os.WriteFile(path, c.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	has := func(args ...string) bool {
+		out, _, err := executeCmd(append([]string{"analyze", path, "--format", "json"}, args...)...)
+		if err != nil {
+			t.Fatalf("analyze: %v", err)
+		}
+		return strings.Contains(out, "Log4Shell")
+	}
+	if has() {
+		t.Error("default --stream-idle unexpectedly joined a stream across a 400 s silence; update the README trade-off")
+	}
+	if !has("--stream-idle", "0") {
+		t.Error("--stream-idle 0 should keep the whole stream and find the split signature")
+	}
+}

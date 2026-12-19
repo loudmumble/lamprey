@@ -71,10 +71,15 @@ type StreamReassembler struct {
 	MaxStreams     int
 	halves         map[string]*halfStream
 	order          []string // preserve first-seen order for deterministic output
-	// pending holds streams assembled when they were evicted to make room
-	// for new ones; the next flush (or Streams) returns them instead of the
-	// data being silently discarded. Bounded by MaxStreams; beyond that the
-	// evicted stream is dropped and counted in dropped.
+	// KeepEvicted, when set, assembles a half-stream evicted to make room
+	// for a new one and hands it to the next flush instead of discarding it.
+	// Only set it if the caller flushes regularly (FlushIdle/FlushReady):
+	// Streams()-only callers would otherwise hold up to MaxStreams extra
+	// streams in memory. Evicted streams that are not kept are counted in
+	// Dropped either way.
+	KeepEvicted bool
+	// pending holds evicted streams (KeepEvicted only), bounded by MaxStreams;
+	// beyond that the evicted stream is dropped and counted in dropped.
 	pending []*ReassembledStream
 	dropped int
 }
@@ -108,12 +113,12 @@ func (r *StreamReassembler) AddPacket(p *capture.ParsedPacket) {
 			oldest := r.order[0]
 			r.order = r.order[1:]
 			if old := r.halves[oldest]; old != nil {
-				if rs := old.assemble(); rs != nil {
-					if len(r.pending) < maxStreams {
+				if r.KeepEvicted && len(r.pending) < maxStreams {
+					if rs := old.assemble(); rs != nil {
 						r.pending = append(r.pending, rs)
-					} else {
-						r.dropped++
 					}
+				} else if old.bytes > 0 {
+					r.dropped++
 				}
 			}
 			delete(r.halves, oldest)
@@ -272,8 +277,17 @@ func (r *StreamReassembler) takePending() []*ReassembledStream {
 	return p
 }
 
-// Dropped reports how many evicted streams were discarded because the
-// pending buffer was full (no flush was called for a long time).
+// TakeEvicted returns and clears streams kept on eviction (KeepEvicted),
+// without flushing any live stream.
+func (r *StreamReassembler) TakeEvicted() []*ReassembledStream {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.takePending()
+}
+
+// Dropped reports how many evicted half-streams with payload were discarded:
+// all of them without KeepEvicted, or those that overflowed the pending
+// buffer with it.
 func (r *StreamReassembler) Dropped() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

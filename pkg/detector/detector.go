@@ -113,8 +113,8 @@ type patternDef struct {
 var patterns = []patternDef{
 	{re: regexp.MustCompile(`(?i)(?:password|passwd|pwd)\s*[=:]\s*([^\s&;"']{3,})`), credType: TypePassword},
 	// Cleartext protocol logins: FTP/POP3 PASS, IMAP LOGIN, SMTP/IMAP AUTH PLAIN.
-	{re: regexp.MustCompile(`(?im)^PASS +([^\r\n]{1,128})`), credType: TypePassword},
-	{re: regexp.MustCompile(`(?m)^[A-Za-z]{0,8}[0-9][A-Za-z0-9.]{0,8} +(?i:LOGIN) +[^\s]+ +([^\r\n]{1,128})`), credType: TypePassword},
+	{re: regexp.MustCompile(`(?im)^PASS +([^\r\n]+)`), credType: TypePassword},
+	{re: regexp.MustCompile(`(?m)^[A-Za-z0-9.]{1,16} +(?i:LOGIN) +\S+ +("[^"\r\n]*"|\S+)\r?$`), credType: TypePassword},
 	{re: regexp.MustCompile(`(?im)^(?:[A-Za-z0-9.]{1,16} +)?AUTH(?:ENTICATE)? +PLAIN +([A-Za-z0-9+/]{8,}=*)`), credType: TypePassword},
 	{re: regexp.MustCompile(`(?i)Authorization:\s*Bearer\s+([A-Za-z0-9\-._~+/]+=*)`), credType: TypeBearerToken},
 	{re: regexp.MustCompile(`(?i)Authorization:\s*Basic\s+([A-Za-z0-9+/]+=*)`), credType: TypeBasicAuth},

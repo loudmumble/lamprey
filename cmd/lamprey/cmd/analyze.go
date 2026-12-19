@@ -51,6 +51,7 @@ var (
 	analyzeHTTP         bool
 	analyzeRollups      bool
 	analyzeML           bool
+	analyzeStreamIdle   time.Duration
 	analyzeFilter       string
 	analyzeLimit        int
 	analyzeOutput       string
@@ -158,6 +159,7 @@ var analyzeCmd = &cobra.Command{
 		var re *reassembly.StreamReassembler
 		if needStreams {
 			re = reassembly.New()
+			re.KeepEvicted = true // flushed every chunk below
 		}
 		var det *detector.CredentialDetector
 		if analyzeCredentials {
@@ -420,7 +422,11 @@ var analyzeCmd = &cobra.Command{
 				}
 			}
 			if re != nil {
-				handleStreams(re.FlushIdle(chunk[len(chunk)-1].Timestamp, streamIdleTimeout))
+				if analyzeStreamIdle > 0 {
+					handleStreams(re.FlushIdle(chunk[len(chunk)-1].Timestamp, analyzeStreamIdle.Seconds()))
+				} else {
+					handleStreams(re.TakeEvicted())
+				}
 			}
 		}
 
@@ -632,12 +638,6 @@ var analyzeCmd = &cobra.Command{
 }
 
 // countAtOrAbove counts report findings whose severity rank >= threshold.
-// streamIdleTimeout is how long (in capture time, seconds) a TCP half-stream
-// may go without a new segment before analyze flushes and analyses it. Long
-// enough to absorb retransmissions after FIN; short enough that memory tracks
-// the number of concurrently active connections, not the capture size.
-const streamIdleTimeout = 120.0
-
 func countAtOrAbove(report *reporter.TrafficReport, threshold int) int {
 	count := 0
 	for _, s := range report.Sections {
@@ -695,6 +695,7 @@ func init() {
 	analyzeCmd.Flags().IntVar(&analyzeWorkers, "workers", 1, "Concurrent dissection workers (>1 enables the parallel pipeline)")
 	analyzeCmd.Flags().BoolVar(&analyzeHTTP, "http", true, "Extract HTTP transactions and scan decoded (chunked/gzip) bodies")
 	analyzeCmd.Flags().BoolVar(&analyzeRollups, "rollups", true, "Include top-N talkers/ports/protocols summary")
+	analyzeCmd.Flags().DurationVar(&analyzeStreamIdle, "stream-idle", 2*time.Minute, "Analyse a TCP stream once it has been silent this long (capture time). Bounds memory; a signature split across a longer silence is missed. 0 keeps every stream until the end of the file")
 	analyzeCmd.Flags().BoolVar(&analyzeML, "ml", false, "Experimental: score flows with an Isolation Forest (unreliable on small captures)")
 	analyzeCmd.Flags().StringVar(&analyzeFilter, "filter", "", "Pre-filter packets (e.g. \"tcp and port 443\")")
 	analyzeCmd.Flags().IntVar(&analyzeLimit, "limit", 0, "Analyze only the first N packets (0 = all)")

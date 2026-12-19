@@ -205,9 +205,11 @@ type AnomalyDetector struct {
 	ipToMAC         map[string]string          // ARP: IP -> last-seen MAC
 	icmpTargets     map[string]map[string]bool // ICMP echo: src -> set of dst IPs
 	beacons         *beaconTracker
-	// listeners holds "ip:port" endpoints seen answering a SYN with SYN-ACK,
-	// so replies from services on high ports (8080, 8443, ...) are not
-	// mistaken for clients probing ephemeral ports.
+	// listeners holds the server->client direction of TCP connections whose
+	// SYN-ACK was seen, keyed by the exact 4-tuple, so replies from services
+	// on high ports (8080, 8443, ...) are not mistaken for clients probing
+	// ephemeral ports. Scoped per connection: the same endpoint opening new
+	// connections (e.g. scanning) is still counted, and UDP never matches.
 	listeners map[string]bool
 	mu        sync.Mutex
 }
@@ -233,8 +235,8 @@ func NewAnomalyDetector(threshold float64) *AnomalyDetector {
 	}
 }
 
-// noteListener records the source of a SYN-ACK as a listening service.
-// Caller holds d.mu.
+// noteListener records the server->client direction of a TCP connection
+// from its SYN-ACK. Caller holds d.mu.
 func (d *AnomalyDetector) noteListener(packet *capture.ParsedPacket) {
 	if packet.TCP == nil || packet.IP == nil || !packet.TCP.IsSynAck() {
 		return
@@ -248,18 +250,22 @@ func (d *AnomalyDetector) noteListener(packet *capture.ParsedPacket) {
 			break
 		}
 	}
-	d.listeners[packet.IP.SrcIP+"|"+strconv.Itoa(packet.TCP.SrcPort)] = true
+	d.listeners[serverDirKey(packet.IP.SrcIP, packet.TCP.SrcPort, packet.IP.DstIP, packet.TCP.DstPort)] = true
+}
+
+func serverDirKey(srcIP string, srcPort int, dstIP string, dstPort int) string {
+	return srcIP + "|" + strconv.Itoa(srcPort) + ">" + dstIP + "|" + strconv.Itoa(dstPort)
 }
 
 // isServerReply reports whether packet travels from a service back to its
-// client: a SYN-ACK, a packet from an endpoint seen answering a handshake, or
-// (when the handshake was not captured) a well-known port talking to an
-// ephemeral one. Caller holds d.mu.
+// client: a SYN-ACK, a TCP packet on a connection whose SYN-ACK came from
+// this side, or (when the handshake was not captured) a well-known port
+// talking to an ephemeral one. Caller holds d.mu.
 func (d *AnomalyDetector) isServerReply(packet *capture.ParsedPacket, srcPort, dstPort int) bool {
 	if packet.TCP != nil && packet.TCP.IsSynAck() {
 		return true
 	}
-	if packet.IP != nil && d.listeners[packet.IP.SrcIP+"|"+strconv.Itoa(srcPort)] {
+	if packet.TCP != nil && packet.IP != nil && d.listeners[serverDirKey(packet.IP.SrcIP, srcPort, packet.IP.DstIP, dstPort)] {
 		return true
 	}
 	return srcPort <= 1024 && dstPort > 1024

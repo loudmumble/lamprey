@@ -32,11 +32,11 @@ These captures are synthetic. They show what each detector covers and where it r
 - **Credentials:** passwords (HTTP forms; FTP/POP3 `PASS`; IMAP `LOGIN`; SMTP/IMAP `AUTH PLAIN`), HTTP Basic/Bearer, session cookies, AWS keys, private keys, database URIs, JWTs, NTLM, and GitHub/Slack/Google/Stripe tokens. Values are redacted by default.
 - **IDS signatures:** 10 built-in high-confidence signatures, plus YAML/JSON rules and a Suricata subset (`content` with `offset`/`depth`/`distance`/`within`/`nocase`, `pcre`, stateful `flowbits`). This is **not** a Suricata replacement: sticky buffers (`http.uri`, `dns.query`, ...), `flow:`, `byte_test` and `threshold` are not supported yet, so most of the ET Open ruleset will not load.
 - **DNS:** tunneling and DGA heuristics, DNS-over-HTTPS by resolver IP or SNI, and IOC matching on resolved addresses.
-- **Behaviour:** port scans, ICMP sweeps, ARP spoofing and periodic C2 beaconing. Infrastructure services that poll by design (DNS, NTP, DHCP, mDNS, ...) are excluded from beacon detection.
+- **Behaviour:** port scans, ICMP sweeps, ARP spoofing and periodic C2 beaconing. Destination ports of services that poll by design (53, 67, 68, 123, 137, 138, 1900, 5353, 5355) are excluded from beacon detection, so a C2 channel deliberately run on those ports is not reported as a beacon.
 - **TLS:** SNI, ALPN, JA3 and JA4 from the cleartext handshake, plus expired, self-signed or weak certificates. TLS 1.2 and 1.3 (AES-GCM) application data can be decrypted from an `SSLKEYLOGFILE` (`lamprey tls-decrypt`).
 - **HTTP:** requests and responses, with de-chunked and gzip/deflate-decoded bodies scanned again. Transferred files can be carved out (`--carve`).
 
-**Context** (reported as `info`; never trips `--fail-on`)
+**Context** (reported as `info`, so it trips `--fail-on info` but not `--fail-on low` or higher)
 - Flows, per-host profiles with services actually answered, MAC vendor, passive OS fingerprint, and GeoIP/ASN (MaxMind `.mmdb` or CSV).
 - Statistical per-flow deviations (packet size, volume, timing) and non-standard ports.
 - Top talkers, ports and protocols.
@@ -55,7 +55,7 @@ Be clear about these before deploying Lamprey anywhere that matters.
 
 - **Not a full IDS.** The signature engine covers a subset of Suricata rules (see above). For production network IDS, use Suricata or Zeek. Lamprey is for fast triage, CI gates and AI-assisted analysis.
 - **Protocol identification is mostly by port.** Deep parsing exists for HTTP, DNS, TLS and QUIC headers only. SMB, Kerberos, LDAP and RDP are labelled, not parsed.
-- **Memory.** `analyze` streams packets and analyses each TCP stream once it goes idle, so memory follows the number of active connections plus the size of the report, not the size of the capture.
+- **Memory.** `analyze` streams packets and analyses each TCP stream once it has been silent for `--stream-idle` (default 2 minutes of capture time), so memory follows the number of active connections plus the size of the report, not the size of the capture. The trade-off: a signature or secret split across a longer silence on one connection is missed. Set `--stream-idle 0` to keep every stream until the end of the file.
 - **Process attribution** (`monitor`, fused `syscalld` build) needs eBPF to be useful. In the `/proc` fallback, short-lived connections are not attributed.
 - **Kernel BPF filters** drop IPv6 packets with extension headers and VLAN-tagged frames that the userspace filter would accept (tcpdump has the same limit).
 - **Webhook SSRF protection** blocks link-local, metadata and multicast addresses, but allows loopback and RFC1918 by design.
@@ -194,6 +194,7 @@ lamprey analyze [OPTIONS] PCAP_FILE
 | `--alert-format string` | `jsonl` | Alert format: `jsonl`, `cef`, `leef`, `syslog` |
 | `--alert-webhook string` | – | POST findings as JSON to this webhook URL |
 | `--alert-dedup duration` | `0` | Suppress duplicate alerts within this window (`0` = disable) |
+| `--stream-idle duration` | `2m` | Analyse a TCP stream once it has been silent this long (capture time). Bounds memory; signatures split across a longer silence are missed. `0` keeps every stream until EOF |
 | `--ml` | `false` | Experimental: score flows with an Isolation Forest. Capped at severity `low`; skipped below 50 flows |
 | `--carve string` | – | Extract HTTP artifacts into this directory (opt-in) |
 | `--save string` | – | Append a session record to a JSONL store |
