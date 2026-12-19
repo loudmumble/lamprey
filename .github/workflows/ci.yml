@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test (race detector)
+        run: go test -race -count=1 ./...
+      - name: Detection corpus (fails on any regression vs internal/corpus/baseline.json)
+        run: go test -count=1 -run '^TestDetectionCorpus$' ./cmd/lamprey/cmd/
+      - name: docs/DETECTION.md is up to date
+        run: |
+          make corpus
+          git diff --exit-code -- docs/DETECTION.md internal/corpus/baseline.json || {
+            echo "::error::Detection results changed. Run 'make corpus' and commit docs/DETECTION.md and internal/corpus/baseline.json."
+            exit 1
+          }
+      - name: Cross-compile all release targets
+        run: make build-all
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Fuzz every parser briefly
+        run: make fuzz FUZZTIME=20s

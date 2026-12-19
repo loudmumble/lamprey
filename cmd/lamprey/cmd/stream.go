@@ -23,6 +23,7 @@ var (
 	streamTLSCert      string
 	streamTLSKey       string
 	streamAllowOrigins []string
+	streamReplayBuffer int
 )
 
 var streamCmd = &cobra.Command{
@@ -33,6 +34,7 @@ var streamCmd = &cobra.Command{
 		"interface with --iface (Linux, requires CAP_NET_RAW).",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		w := cmd.OutOrStdout()
+		ew := cmd.ErrOrStderr()
 		if streamPcap != "" && streamIface != "" {
 			return fmt.Errorf("specify either --pcap or --iface, not both")
 		}
@@ -48,6 +50,9 @@ var streamCmd = &cobra.Command{
 		server.AllowedOrigins = streamAllowOrigins
 		if streamPcap != "" {
 			server.ReplayOnConnect = true
+		}
+		if streamReplayBuffer > 0 {
+			server.MaxMessageLog = streamReplayBuffer
 		}
 
 		info := server.Start()
@@ -83,6 +88,9 @@ var streamCmd = &cobra.Command{
 			}
 			fmt.Fprintf(w, "Broadcasting %d packets from %s to connected clients.\n", len(packets), streamPcap)
 			feedPacketsWithEngine(server, diss, engine, packets)
+			if buffered, total := server.ReplayCoverage(); buffered < total {
+				fmt.Fprintf(ew, "Warning: produced %d events but only the last %d are kept for replay; clients connecting now miss the first %d. Raise --replay-buffer to keep more.\n", total, buffered, total-buffered)
+			}
 			fmt.Fprintf(w, "Done broadcasting. Server still listening; Ctrl-C to stop.\n")
 		case streamIface != "":
 			fmt.Fprintf(w, "Live-streaming from %s. Ctrl-C to stop.\n", streamIface)
@@ -197,6 +205,7 @@ func init() {
 	streamCmd.Flags().StringVar(&streamHost, "host", "127.0.0.1", "WebSocket bind host")
 	streamCmd.Flags().IntVar(&streamPort, "port", 8765, "WebSocket bind port")
 	streamCmd.Flags().StringVar(&streamPcap, "pcap", "", "Replay a PCAP file as analysis events")
+	streamCmd.Flags().IntVar(&streamReplayBuffer, "replay-buffer", 10000, "Events kept for replay to clients that connect after --pcap broadcasting")
 	streamCmd.Flags().StringVar(&streamIface, "iface", "", "Live-capture an interface and stream events (Linux)")
 	streamCmd.Flags().StringSliceVar(&streamAllowOrigins, "allow-origin", nil, "Extra browser Origin(s) allowed to connect, e.g. https://dash.example:8443 (loopback origins are always allowed)")
 	streamCmd.Flags().StringVar(&streamToken, "token", "", "Bearer token required on /ws connections (or LAMPREY_STREAM_TOKEN env var)")

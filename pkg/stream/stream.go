@@ -200,6 +200,15 @@ func (s *StreamServer) RemoveClient(clientID string) bool {
 	return false
 }
 
+// ReplayCoverage reports how many events the replay buffer holds and how many
+// have been broadcast in total. When buffered < total, clients that connect
+// now will not see the earliest events.
+func (s *StreamServer) ReplayCoverage() (buffered, total int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.messageLog), s.eventsBroadcast
+}
+
 // Broadcast sends a message to all subscribed clients without holding the
 // server mutex across blocking network writes.
 func (s *StreamServer) Broadcast(message *WSMessage) []string {

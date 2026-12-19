@@ -1,37 +1,70 @@
 # Lamprey
 
-Real-time network traffic analysis and Intrusion Detection System (IDS). Lamprey sniffs live interfaces or parses PCAP files to identify protocols, detect credential leaks, profile hosts, and flag statistical anomalies using a high-performance pure-Go signature engine.
+Lamprey is a single, dependency-free binary for triaging network captures. Give it a `.pcap`/`.pcapng` (or a live Linux interface) and it reports leaked credentials, exploit attempts, DNS tunneling, scans, ARP spoofing and C2 beaconing, along with hosts, flows and TLS fingerprints. Output is JSON, HTML, SARIF or SIEM formats. It also runs as an MCP server, so an AI assistant can analyse captures directly.
 
-> **Version 0.5.0-RC** -- Release Candidate with Live IDS capabilities.
+It is written in pure Go: no libpcap, no tshark, no Python. `CGO_ENABLED=0` builds run on Linux, macOS and Windows (live capture is Linux-only).
+
+> **Version 0.5.0-RC.** Release candidate. See [what works and what doesn't](#status-and-limitations) before relying on it.
+
+---
+
+## What it detects, measured
+
+Every release is checked against a labelled corpus of 33 small captures built in code (24 attacks, 9 benign). CI fails if any result regresses. Current results are in **[docs/DETECTION.md](docs/DETECTION.md)**:
+
+- **21 of 24** attack scenarios detected. Detected: FTP, IMAP, SMTP and HTTP logins in cleartext, credentials split across packets, AWS/GitHub tokens, private keys, Log4Shell, Shellshock, path traversal, SQL injection, reverse shells, EICAR, DNS tunneling and DGA, ARP spoofing, ICMP sweeps, port scans and C2 beacons.
+- **8 of 9** benign captures produce no alert at severity low or above.
+- The misses are deliberate hard cases, kept to show real limits: obfuscated Log4Shell, URL-encoded SQL injection, a beacon with 30% jitter, and a chat heartbeat that looks like a beacon.
+
+These captures are synthetic. They show what each detector covers and where it raises false alarms. They are not a real-world detection rate.
 
 ---
 
 ## Features
 
-- **Live Interface Sniffing** -- Bind to any network interface for real-time traffic monitoring (no libpcap required). Linux-only (raw AF_PACKET socket); file analysis works on all platforms.
-- **IDS Signature Scanner** -- Aho-Corasick multi-pattern engine; built-in signatures plus YAML/JSON rule files and a Suricata-subset importer. Exposed via `lamprey scan` and `analyze --ids`.
-- **DNS analysis** -- parses DNS over UDP/TCP (questions + answers), flags tunneling and DGA domains via entropy heuristics, and matches resolved IPs against IOC feeds (passive DNS).
-- **TLS fingerprinting & cert inspection** -- extracts SNI/ALPN/versions, computes JA3 and JA4 from the clear-text handshake (no decryption), and flags expired/self-signed/weak certificates.
-- **HTTP analysis** -- parses requests/responses, de-chunks and decompresses (gzip/deflate) bodies before scanning, and extracts artifacts.
-- **ICMP & ARP** -- parses both, with ARP-spoofing (IP↔MAC conflict) and ICMP echo-sweep detection.
-- **Enrichment** -- flows (bytes/packets/duration), MAC OUI vendor, p0f-style passive OS fingerprint, GeoIP/ASN (MaxMind `.mmdb` or CSV), and local IOC matching.
-- **Outputs & integration** -- JSON/table/CSV/YAML/SARIF/HTML reports, CEF/LEEF/syslog/JSONL alerts to file or webhook, `--fail-on` CI gate, and JSONL session persistence.
-- **TLS decryption** -- decrypts captured TLS 1.3 / 1.2 (AES-GCM) application data from an NSS key-log (`SSLKEYLOGFILE`); pure Go, no MITM (`lamprey tls-decrypt`).
-- **Active recon** -- concurrent TCP connect scanning, banner grabbing, and CIDR host discovery (`lamprey probe`).
-- **Advanced IDS rules** -- Suricata/Snort multi-content (offset/depth/distance/within), PCRE, and stateful flowbits (`scan --suricata`).
-- **ML anomaly detection** -- unsupervised Isolation Forest scoring per-flow features (`analyze --ml`).
-- **Kernel-side BPF filtering** -- common `sniff` filters compile to classic BPF attached in-kernel (SO_ATTACH_FILTER), no libpcap.
-- **Host process attribution** -- `lamprey monitor` annotates flows with the owning process (PID/comm/UID) via the optional, build-tagged `syscalld` integration (NDR + endpoint).
-- **Credential detection v2** -- passwords, API keys, private keys, JWTs, NTLM, and provider tokens (GitHub/Slack/Google/Stripe) with validators and entropy gating.
-- **Premium Wails GUI** -- Glassmorphism dashboard with real-time packet visualization and security alerts.
-- **PCAP & PCAPNG analysis** -- load and parse both classic `.pcap` (little/big-endian, microsecond and nanosecond) and `.pcapng` files with a pure-Go parser. Streaming loader keeps memory bounded on large captures.
-- **IPv4, IPv6, TCP & UDP** -- full layer 2-4 parsing including IPv6 extension-header chains and UDP payloads.
-- **TCP stream reassembly** -- `analyze --reassemble` reconstructs ordered streams so credentials/signatures split across packets are caught.
-- **Protocol dissection** -- identifies 10+ protocols by port and payload signatures.
-- **Credential detection** -- scans cleartext payloads for passwords, API keys, and private key headers.
-- **Anomaly detection** -- statistical baseline tracking per flow; flags volume spikes and port scans.
-- **Host profiling** -- builds per-IP profiles with services, OS hints, and peer tracking.
-- **WebSocket & Wails Bindings** -- broadcasts analysis events to connected clients and UI.
+**Capture and parsing**
+- PCAP and PCAPNG (both endiannesses, micro/nanosecond timestamps) with a pure-Go streaming parser.
+- IPv4, IPv6 (including extension-header chains), TCP, UDP, ICMP and ARP.
+- TCP stream reassembly (`--reassemble`) so secrets and signatures split across packets are caught.
+- Live capture on Linux through a raw AF_PACKET socket. Common filters compile to in-kernel BPF.
+
+**Detection**
+- **Credentials:** passwords (HTTP forms; FTP/POP3 `PASS`; IMAP `LOGIN`; SMTP/IMAP `AUTH PLAIN`), HTTP Basic/Bearer, session cookies, AWS keys, private keys, database URIs, JWTs, NTLM, and GitHub/Slack/Google/Stripe tokens. Values are redacted by default.
+- **IDS signatures:** 10 built-in high-confidence signatures, plus YAML/JSON rules and a Suricata subset (`content` with `offset`/`depth`/`distance`/`within`/`nocase`, `pcre`, stateful `flowbits`). This is **not** a Suricata replacement: sticky buffers (`http.uri`, `dns.query`, ...), `flow:`, `byte_test` and `threshold` are not supported yet, so most of the ET Open ruleset will not load.
+- **DNS:** tunneling and DGA heuristics, DNS-over-HTTPS by resolver IP or SNI, and IOC matching on resolved addresses.
+- **Behaviour:** port scans, ICMP sweeps, ARP spoofing and periodic C2 beaconing. Destination ports of services that poll by design (53, 67, 68, 123, 137, 138, 1900, 5353, 5355) are excluded from beacon detection, so a C2 channel deliberately run on those ports is not reported as a beacon.
+- **TLS:** SNI, ALPN, JA3 and JA4 from the cleartext handshake, plus expired, self-signed or weak certificates. TLS 1.2 and 1.3 (AES-GCM) application data can be decrypted from an `SSLKEYLOGFILE` (`lamprey tls-decrypt`).
+- **HTTP:** requests and responses, with de-chunked and gzip/deflate-decoded bodies scanned again. Transferred files can be carved out (`--carve`).
+
+**Context** (reported as `info`, so it trips `--fail-on info` but not `--fail-on low` or higher)
+- Flows, per-host profiles with services actually answered, MAC vendor, passive OS fingerprint, and GeoIP/ASN (MaxMind `.mmdb` or CSV).
+- Statistical per-flow deviations (packet size, volume, timing) and non-standard ports.
+- Top talkers, ports and protocols.
+
+**Output and integration**
+- Reports in JSON, table, CSV, YAML, SARIF and self-contained HTML. Alerts in JSONL, CEF, LEEF or syslog, to a file or a webhook.
+- `--fail-on <severity>` CI gate, plus session history with `history diff`.
+- MCP server (stdio) with 8 tools, plus resources and prompts. Also a WebSocket event stream (`lamprey stream`).
+- Active recon (`lamprey probe`): TCP connect scan, banner grab and CIDR discovery.
+
+---
+
+## Status and limitations
+
+Be clear about these before deploying Lamprey anywhere that matters.
+
+- **Not a full IDS.** The signature engine covers a subset of Suricata rules (see above). For production network IDS, use Suricata or Zeek. Lamprey is for fast triage, CI gates and AI-assisted analysis.
+- **Protocol identification is mostly by port.** Deep parsing exists for HTTP, DNS, TLS and QUIC headers only. SMB, Kerberos, LDAP and RDP are labelled, not parsed.
+- **Memory.** `analyze` streams packets and analyses each TCP stream once it has been silent for `--stream-idle` (default 2 minutes of capture time), so memory follows the number of active connections plus the size of the report, not the size of the capture. The trade-off: a signature or secret split across a longer silence on one connection is missed. Set `--stream-idle 0` to keep every stream until the end of the file.
+- **Process attribution** (`monitor`, fused `syscalld` build) needs eBPF to be useful. In the `/proc` fallback, short-lived connections are not attributed.
+- **Kernel BPF filters** drop IPv6 packets with extension headers and VLAN-tagged frames that the userspace filter would accept (tcpdump has the same limit).
+- **Webhook SSRF protection** blocks link-local, metadata and multicast addresses, but allows loopback and RFC1918 by design.
+
+**Experimental (off by default, hidden from `--help`):**
+- `analyze --ml`: Isolation Forest flow scoring. Results are capped at severity `low`, and scoring is skipped below 50 flows.
+- `--dw-url` / `--dw-token` / `--dw-ca` (Darkwarden): enrols and renews an identity, but does not yet use it for mTLS or denylist checks.
+- `--marshald-url` (Marshald): best-effort registration that may not finish before short commands exit.
+- **GUI** (`gui/`, Wails): a separate module that needs the frontend built with npm. It isn't covered by CI or the detection corpus.
 
 ---
 
@@ -161,7 +194,8 @@ lamprey analyze [OPTIONS] PCAP_FILE
 | `--alert-format string` | `jsonl` | Alert format: `jsonl`, `cef`, `leef`, `syslog` |
 | `--alert-webhook string` | – | POST findings as JSON to this webhook URL |
 | `--alert-dedup duration` | `0` | Suppress duplicate alerts within this window (`0` = disable) |
-| `--ml` | `false` | Score flows with an Isolation Forest (ML anomaly detection) |
+| `--stream-idle duration` | `2m` | Analyse a TCP stream once it has been silent this long (capture time). Bounds memory; signatures split across a longer silence are missed. `0` keeps every stream until EOF |
+| `--ml` | `false` | Experimental: score flows with an Isolation Forest. Capped at severity `low`; skipped below 50 flows |
 | `--carve string` | – | Extract HTTP artifacts into this directory (opt-in) |
 | `--save string` | – | Append a session record to a JSONL store |
 
@@ -409,6 +443,10 @@ make build-syscalld          # or: go build -tags syscalld
 sudo ./build/lamprey-syscalld monitor eth0 --filter "tcp and port 443"
 ```
 
+Attribution is only reliable when the sensor uses eBPF. In its `/proc` polling
+fallback, the sensor reports no PID and misses connections that last under about a
+second; Lamprey then leaves those flows unattributed rather than guessing.
+
 Without the `syscalld` tag, `monitor` runs capture + detection only and prints
 *"Process attribution: disabled"*. The fused build requires the sibling
 `../syscalld` checkout (wired via a `replace` directive) and Linux + `CAP_NET_RAW`.
@@ -429,6 +467,7 @@ lamprey stream [OPTIONS]
 | `--port int` | `8765` | Bind port |
 | `--pcap string` | – | Replay a PCAP file as analysis events |
 | `--iface string` | – | Live-capture an interface and stream events (Linux) |
+| `--replay-buffer int` | `10000` | Events kept for clients that connect after `--pcap` broadcasting finishes. A warning is printed if events are dropped |
 | `--token string` | – | Bearer token required on `/ws` connections (or `LAMPREY_STREAM_TOKEN` env var) |
 | `--allow-origin strings` | – | Extra browser `Origin`s allowed to connect (loopback origins and non-browser clients without an `Origin` header are always allowed) |
 | `--tls-cert string` | – | TLS certificate PEM file (enables `wss://`) |
@@ -710,9 +749,14 @@ make test
 go test ./... -v -count=1
 ```
 
-394 tests (plus a separate GUI module suite, which needs the frontend built first: `cd gui/frontend && npm ci && npm run build`) cover all packages: config, capture (PCAP/PCAPNG parsing, IPv4/IPv6/TCP/UDP, streaming loader, writer), TCP reassembly, dissection, credential detection, DNS, TLS/JA3/JA4, the Aho-Corasick scanner, packet filter, flows, OUI, fingerprinting, GeoIP, IOC, alerts, carving, store, the concurrent pipeline, reporting, the WebSocket server, MCP tools, and CLI commands.
+410 tests (plus a separate GUI module suite, which needs the frontend built first: `cd gui/frontend && npm ci && npm run build`) cover all packages: config, capture (PCAP/PCAPNG parsing, IPv4/IPv6/TCP/UDP, streaming loader, writer), TCP reassembly, dissection, credential detection, DNS, TLS/JA3/JA4, the Aho-Corasick scanner, packet filter, flows, OUI, fingerprinting, GeoIP, IOC, alerts, carving, store, the concurrent pipeline, reporting, the WebSocket server, MCP tools, and CLI commands.
+
+Also:
 
 ```bash
+make corpus             # re-run the labelled detection corpus and regenerate docs/DETECTION.md
+make fuzz FUZZTIME=60s  # fuzz every parser (pcap, L2-L4, DNS, TLS, HTTP, QUIC, rules, ...)
+
 # Short output
 make test-short
 

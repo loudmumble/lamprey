@@ -312,8 +312,8 @@ func TestUnusualPortOncePerFlowAndSeverity(t *testing.T) {
 		for _, a := range d.Analyze(p) {
 			if a.AnomalyType == TypeUnusualPort {
 				count++
-				if a.Summary()["severity"] != "low" {
-					t.Errorf("unusual_port severity = %v, want low", a.Summary()["severity"])
+				if a.Summary()["severity"] != "info" {
+					t.Errorf("unusual_port severity = %v, want info (context, not a threat)", a.Summary()["severity"])
 				}
 			}
 			if a.AnomalyType == TypeNewConnection && a.Summary()["severity"] != "info" {
@@ -326,5 +326,98 @@ func TestUnusualPortOncePerFlowAndSeverity(t *testing.T) {
 	}
 	if SeverityForScore(0.9) != "high" || SeverityForScore(0.6) != "medium" || SeverityForScore(0.1) != "low" {
 		t.Fatal("SeverityForScore mapping changed")
+	}
+}
+
+func tcpPkt(ts float64, src, dst string, sport, dport int, flags int) *capture.ParsedPacket {
+	return &capture.ParsedPacket{
+		Timestamp: ts,
+		IP:        &capture.IPHeader{SrcIP: src, DstIP: dst, TTL: 64, Protocol: capture.ProtoTCP},
+		TCP:       &capture.TCPHeader{SrcPort: sport, DstPort: dport, DataOffset: 5, Flags: flags},
+	}
+}
+
+// A service on a high port answering many clients must not be reported as
+// port-scanning its clients' ephemeral ports.
+func TestHighPortServerIsNotAPortScanner(t *testing.T) {
+	d := NewAnomalyDetector(2.0)
+	for i := 0; i < 40; i++ {
+		cport := 41000 + i
+		ts := float64(1000 + i)
+		d.Analyze(tcpPkt(ts, "10.0.0.5", "10.0.0.80", cport, 8080, capture.TCPSyn))
+		d.Analyze(tcpPkt(ts+0.001, "10.0.0.80", "10.0.0.5", 8080, cport, capture.TCPSyn|capture.TCPAck))
+		for _, a := range d.Analyze(tcpPkt(ts+0.002, "10.0.0.80", "10.0.0.5", 8080, cport, capture.TCPAck|capture.TCPPsh)) {
+			if a.AnomalyType == TypePortScan {
+				t.Fatalf("server on :8080 flagged as port scanner: %s", a.Description)
+			}
+		}
+	}
+}
+
+// A real scan is still detected when the targets answer with RST.
+func TestPortScanStillDetectedWithRSTReplies(t *testing.T) {
+	d := NewAnomalyDetector(2.0)
+	found := false
+	for p := 1; p <= 60; p++ {
+		ts := float64(1000 + p)
+		for _, a := range d.Analyze(tcpPkt(ts, "203.0.113.9", "10.0.0.80", 61000, p, capture.TCPSyn)) {
+			if a.AnomalyType == TypePortScan {
+				found = true
+			}
+		}
+		d.Analyze(tcpPkt(ts+0.001, "10.0.0.80", "203.0.113.9", p, 61000, capture.TCPRst|capture.TCPAck))
+	}
+	if !found {
+		t.Fatal("expected port_scan for a 60-port SYN scan")
+	}
+}
+
+func TestNTPPollingIsNotABeacon(t *testing.T) {
+	d := NewAnomalyDetector(2.0)
+	for i := 0; i < 20; i++ {
+		p := &capture.ParsedPacket{
+			Timestamp: float64(1000 + i*64),
+			IP:        &capture.IPHeader{SrcIP: "10.0.0.5", DstIP: "10.0.0.1", TTL: 64, Protocol: capture.ProtoUDP},
+			UDP:       &capture.UDPHeader{SrcPort: 123, DstPort: 123},
+		}
+		for _, a := range d.Analyze(p) {
+			if a.AnomalyType == TypeBeacon {
+				t.Fatalf("NTP polling flagged as C2 beacon: %s", a.Description)
+			}
+		}
+	}
+}
+
+func TestStatisticalDeviationsAreInformational(t *testing.T) {
+	for _, typ := range []AnomalyType{TypePayloadSize, TypeVolumeSpike, TypeTimingAnomaly, TypeUnusualPort, TypeNewConnection} {
+		a := &Anomaly{AnomalyType: typ, Score: 0.95}
+		if got := a.Severity(); got != "info" {
+			t.Errorf("%s severity = %s, want info", typ, got)
+		}
+	}
+	for _, typ := range []AnomalyType{TypePortScan, TypeARPSpoof, TypeICMPSweep, TypeBeacon} {
+		a := &Anomaly{AnomalyType: typ, Score: 0.95}
+		if got := a.Severity(); got != "high" {
+			t.Errorf("%s severity = %s, want high", typ, got)
+		}
+	}
+}
+
+// A host that runs a high-port service must still be caught when it scans
+// another host, and its TCP listener state must not affect UDP accounting.
+func TestServerThatScansIsStillDetected(t *testing.T) {
+	d := NewAnomalyDetector(2.0)
+	d.Analyze(tcpPkt(999, "10.0.0.5", "10.0.0.80", 41000, 8080, capture.TCPSyn))
+	d.Analyze(tcpPkt(999.001, "10.0.0.80", "10.0.0.5", 8080, 41000, capture.TCPSyn|capture.TCPAck))
+	found := false
+	for p := 1; p <= 30; p++ {
+		for _, a := range d.Analyze(tcpPkt(float64(1000+p), "10.0.0.80", "10.0.0.99", 8080, p, capture.TCPSyn)) {
+			if a.AnomalyType == TypePortScan {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("scan from a host that also serves :8080 was not detected")
 	}
 }

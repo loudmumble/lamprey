@@ -1,4 +1,4 @@
-.PHONY: build build-local build-syscalld build-linux build-darwin build-win build-android build-all test test-short bench clean
+.PHONY: build build-local build-syscalld build-linux build-darwin build-win build-android build-all test test-short bench corpus fuzz clean
 
 BINARY_NAME := lamprey
 BUILD_DIR   := build
@@ -49,6 +49,21 @@ test-short:
 
 bench:
 	$(GO) test ./... -bench=. -benchmem -run=^$$
+
+# Regenerate docs/DETECTION.md and internal/corpus/baseline.json from the
+# labelled scenarios in internal/corpus. Commit both when results change.
+corpus:
+	LAMPREY_UPDATE_CORPUS=1 go test ./cmd/lamprey/cmd/ -run '^TestDetectionCorpus$$' -count=1
+
+# Run every fuzz target for FUZZTIME each (default 30s).
+FUZZTIME ?= 30s
+fuzz:
+	@for f in $$(grep -l '^func Fuzz' pkg/*/fuzz_test.go); do \
+	  d=$$(dirname $$f); \
+	  for t in $$(grep -oh '^func Fuzz[A-Za-z0-9]*' $$f | cut -c6-); do \
+	    echo "== $$d $$t"; go test ./$$d -run '^$$' -fuzz "^$$t$$" -fuzztime $(FUZZTIME) || exit 1; \
+	  done; \
+	done
 
 clean:
 	rm -rf $(BUILD_DIR)

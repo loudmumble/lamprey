@@ -41,10 +41,16 @@ func (bt *beaconTracker) reset() {
 	bt.order = nil
 }
 
+// periodicInfraPorts are services that poll on a fixed schedule by design
+// (DNS resolvers, NTP, DHCP renewals, NetBIOS/mDNS/SSDP/LLMNR announcements).
+// Flagging them as C2 beacons is a guaranteed false positive; DNS-based C2 is
+// covered by the DNS tunneling/DGA detectors instead.
+var periodicInfraPorts = map[int]bool{53: true, 67: true, 68: true, 123: true, 137: true, 138: true, 1900: true, 5353: true, 5355: true}
+
 // observe records a packet timestamp for (srcIP, dstIP, dstPort) and returns a
 // TypeBeacon anomaly once when the flow exhibits regular periodic beaconing.
 func (bt *beaconTracker) observe(srcIP, dstIP string, dstPort int, ts float64) *Anomaly {
-	if srcIP == "" || dstIP == "" || ts <= 0 {
+	if srcIP == "" || dstIP == "" || ts <= 0 || periodicInfraPorts[dstPort] {
 		return nil
 	}
 	key := fmt.Sprintf("%s->%s:%d", srcIP, dstIP, dstPort)
