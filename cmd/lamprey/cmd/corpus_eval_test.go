@@ -1,0 +1,218 @@
+package cmd
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/loudmumble/lamprey/internal/corpus"
+	"github.com/loudmumble/lamprey/pkg/alert"
+)
+
+// corpusResult is the outcome of one labelled scenario.
+type corpusResult struct {
+	Scenario corpus.Scenario
+	Passed   bool
+	Missing  []corpus.Expect
+	// Noise lists alerts at severity low or above that the scenario did not
+	// ask for (for benign scenarios these are false positives).
+	Noise []alert.Event
+}
+
+func runCorpusScenario(t *testing.T, sc corpus.Scenario) corpusResult {
+	t.Helper()
+	c := &corpus.Capture{}
+	sc.Build(c)
+	dir := t.TempDir()
+	pcapPath := filepath.Join(dir, sc.Name+".pcap")
+	if err := os.WriteFile(pcapPath, c.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alertPath := filepath.Join(dir, "alerts.jsonl")
+	args := append([]string{"analyze", pcapPath, "--format", "json", "-o", filepath.Join(dir, "report.json"),
+		"--alert-file", alertPath, "--alert-format", "jsonl"}, sc.Args...)
+	if _, stderr, err := executeCmd(args...); err != nil {
+		t.Fatalf("%s: analyze failed: %v\n%s", sc.Name, err, stderr)
+	}
+	var events []alert.Event
+	if f, err := os.Open(alertPath); err == nil {
+		s := bufio.NewScanner(f)
+		s.Buffer(make([]byte, 1<<20), 1<<20)
+		for s.Scan() {
+			var ev alert.Event
+			if err := json.Unmarshal(s.Bytes(), &ev); err != nil {
+				t.Fatalf("%s: bad alert line: %v", sc.Name, err)
+			}
+			events = append(events, ev)
+		}
+		f.Close()
+	}
+
+	res := corpusResult{Scenario: sc}
+	matched := make([]bool, len(events))
+	for _, want := range sc.Expect {
+		found := false
+		for i, ev := range events {
+			if ev.Category == want.Category && strings.Contains(strings.ToLower(ev.Name), strings.ToLower(want.Name)) {
+				found = true
+				matched[i] = true
+			}
+		}
+		if !found {
+			res.Missing = append(res.Missing, want)
+		}
+	}
+	for i, ev := range events {
+		if !matched[i] && severityRank[ev.Severity] >= severityRank["low"] {
+			res.Noise = append(res.Noise, ev)
+		}
+	}
+	if sc.Benign {
+		res.Passed = len(res.Noise) == 0
+	} else {
+		res.Passed = len(res.Missing) == 0
+	}
+	return res
+}
+
+func loadCorpusBaseline(t *testing.T) map[string]bool {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "internal", "corpus", "baseline.json"))
+	if err != nil {
+		t.Fatalf("read baseline: %v", err)
+	}
+	var b map[string]bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		t.Fatalf("parse baseline: %v", err)
+	}
+	return b
+}
+
+// TestDetectionCorpus runs every labelled scenario and fails if any scenario
+// that passed in internal/corpus/baseline.json now fails (a regression), or if
+// a scenario is missing from the baseline. When a scenario starts passing,
+// the test tells you to update the baseline so the improvement is locked in.
+//
+// Set LAMPREY_UPDATE_CORPUS=1 to rewrite baseline.json and docs/DETECTION.md.
+func TestDetectionCorpus(t *testing.T) {
+	baseline := loadCorpusBaseline(t)
+	var results []corpusResult
+	for _, sc := range corpus.Scenarios() {
+		results = append(results, runCorpusScenario(t, sc))
+	}
+
+	if os.Getenv("LAMPREY_UPDATE_CORPUS") == "1" {
+		writeCorpusOutputs(t, results)
+		return
+	}
+	for _, r := range results {
+		want, ok := baseline[r.Scenario.Name]
+		switch {
+		case !ok:
+			t.Errorf("scenario %q is not in baseline.json; run with LAMPREY_UPDATE_CORPUS=1", r.Scenario.Name)
+		case want && !r.Passed:
+			t.Errorf("REGRESSION in %q: %s", r.Scenario.Name, describeCorpusFailure(r))
+		case !want && r.Passed:
+			t.Errorf("%q now passes; run with LAMPREY_UPDATE_CORPUS=1 to record the improvement", r.Scenario.Name)
+		}
+	}
+}
+
+func describeCorpusFailure(r corpusResult) string {
+	var parts []string
+	for _, m := range r.Missing {
+		parts = append(parts, fmt.Sprintf("missed %s/%s", m.Category, m.Name))
+	}
+	for _, n := range r.Noise {
+		parts = append(parts, fmt.Sprintf("%s %s/%s", n.Severity, n.Category, n.Name))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func writeCorpusOutputs(t *testing.T, results []corpusResult) {
+	t.Helper()
+	b := map[string]bool{}
+	for _, r := range results {
+		b[r.Scenario.Name] = r.Passed
+	}
+	data, _ := json.MarshalIndent(b, "", "  ")
+	if err := os.WriteFile(filepath.Join("..", "..", "..", "internal", "corpus", "baseline.json"), append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("..", "..", "..", "docs", "DETECTION.md"), []byte(renderDetectionDoc(results)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func renderDetectionDoc(results []corpusResult) string {
+	var attack, benign []corpusResult
+	for _, r := range results {
+		if r.Scenario.Benign {
+			benign = append(benign, r)
+		} else {
+			attack = append(attack, r)
+		}
+	}
+	count := func(rs []corpusResult) int {
+		n := 0
+		for _, r := range rs {
+			if r.Passed {
+				n++
+			}
+		}
+		return n
+	}
+	var sb strings.Builder
+	sb.WriteString("# Detection results\n\n")
+	sb.WriteString("Generated by `make corpus` from the labelled scenarios in [`internal/corpus`](../internal/corpus/scenarios.go). ")
+	sb.WriteString("Every capture is built in code, so each one can be read and reproduced. CI fails if a scenario that passes here stops passing.\n\n")
+	sb.WriteString("These are synthetic captures, built to show what each detector catches and where it raises false alarms. ")
+	sb.WriteString("They are not a measure of real-world detection rates.\n\n")
+	fmt.Fprintf(&sb, "**Attack scenarios detected:** %d of %d  \n", count(attack), len(attack))
+	fmt.Fprintf(&sb, "**Benign scenarios with no false positives (severity low or above):** %d of %d\n\n", count(benign), len(benign))
+
+	sb.WriteString("## Attack scenarios\n\n| Scenario | What it contains | Expected | Result |\n|---|---|---|---|\n")
+	for _, r := range attack {
+		var exp []string
+		for _, e := range r.Scenario.Expect {
+			exp = append(exp, e.Category+": "+e.Name)
+		}
+		res := "Detected"
+		if !r.Passed {
+			res = "**Missed** (" + describeCorpusFailure(corpusResult{Missing: r.Missing}) + ")"
+		}
+		fmt.Fprintf(&sb, "| `%s` | %s | %s | %s |\n", r.Scenario.Name, r.Scenario.Description, strings.Join(exp, ", "), res)
+	}
+	sb.WriteString("\n## Benign scenarios\n\n| Scenario | What it contains | Result |\n|---|---|---|\n")
+	for _, r := range benign {
+		res := "Clean"
+		if !r.Passed {
+			res = "**False positives:** " + summarizeNoise(r.Noise)
+		}
+		fmt.Fprintf(&sb, "| `%s` | %s | %s |\n", r.Scenario.Name, r.Scenario.Description, res)
+	}
+	sb.WriteString("\nKnown false positives are listed so they can be fixed. They are not hidden.\n")
+	return sb.String()
+}
+
+func summarizeNoise(evs []alert.Event) string {
+	counts := map[string]int{}
+	for _, e := range evs {
+		counts[fmt.Sprintf("%s %s/%s", e.Severity, e.Category, e.Name)]++
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var parts []string
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s ×%d", k, counts[k]))
+	}
+	return strings.Join(parts, ", ")
+}
