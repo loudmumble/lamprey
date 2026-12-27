@@ -644,3 +644,152 @@ func TestClientRunWorkerRetriesFailedTerminalReports(t *testing.T) {
 		t.Fatalf("unexpected outputs: completed=%q failed=%q", completedOutput, failedOutput)
 	}
 }
+
+func TestClientMTLSRequiresHTTPSWithoutToken(t *testing.T) {
+	t.Setenv(tlsCertEnv, "")
+	t.Setenv(tlsKeyEnv, "")
+	t.Setenv(tlsCAEnv, "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
+
+	ca, err := certgen.NewCA("lamprey-https-only", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, _, err := ca.PEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spiffe, _ := url.Parse("spiffe://fleet.local/agent/lamprey")
+	cliCertPEM, cliKeyPEM, err := ca.IssueURI("lamprey", []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, []*url.URL{spiffe}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	svidDir := filepath.Join(dir, "svid")
+	_ = os.MkdirAll(svidDir, 0o700)
+	_ = os.WriteFile(filepath.Join(svidDir, "cert.pem"), cliCertPEM, 0o600)
+	_ = os.WriteFile(filepath.Join(svidDir, "key.pem"), cliKeyPEM, 0o600)
+	_ = os.WriteFile(filepath.Join(svidDir, "ca.pem"), caPEM, 0o644)
+
+	var httpHits int
+	var mu sync.Mutex
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		httpHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpSrv.Close()
+
+	// Direct plain HTTP URL with mTLS credentials and no token must fail closed.
+	cHTTP := NewClient(httpSrv.URL, dir, ":8765")
+	cHTTP.agentID = "agent-mtls-http"
+	if err := cHTTP.Heartbeat(context.Background()); err == nil {
+		t.Fatal("expected Heartbeat over cleartext HTTP with mTLS credentials to fail")
+	}
+
+	mu.Lock()
+	gotHits := httpHits
+	mu.Unlock()
+	if gotHits != 0 {
+		t.Fatalf("cleartext HTTP server received %d requests; want 0", gotHits)
+	}
+}
+
+func TestClientRunWorkerDropsPermanent4xxTerminalReports(t *testing.T) {
+	t.Setenv(tlsCertEnv, "")
+	t.Setenv(tlsKeyEnv, "")
+	t.Setenv(tlsCAEnv, "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
+
+	for _, code := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict} {
+		if !isPermanentReportError(&httpStatusError{statusCode: code, msg: "perm"}) {
+			t.Fatalf("expected HTTP %d to be treated as permanent", code)
+		}
+	}
+	for _, code := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		if isPermanentReportError(&httpStatusError{statusCode: code, msg: "retryable"}) {
+			t.Fatalf("expected HTTP %d to be treated as retryable", code)
+		}
+	}
+
+	var (
+		mu         sync.Mutex
+		taskStates = map[string]string{"t-perm": "submitted", "t-retry": "submitted"}
+		permTries  int
+		retryTries int
+		doneCh     = make(chan struct{})
+		doneOnce   sync.Once
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/tasks":
+			var out []Task
+			for id, st := range taskStates {
+				if st == "submitted" {
+					out = append(out, Task{TaskID: id, Title: id, Status: st})
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"tasks": out})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/accept"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/tasks/"), "/accept")
+			taskStates[id] = "working"
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/complete"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/tasks/"), "/complete")
+			if id == "t-perm" {
+				permTries++
+				http.Error(w, "already terminal", http.StatusConflict)
+				return
+			}
+			retryTries++
+			if retryTries == 1 {
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+				return
+			}
+			taskStates[id] = "completed"
+			w.WriteHeader(http.StatusOK)
+			doneOnce.Do(func() { close(doneCh) })
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, t.TempDir(), ":8765")
+	c.agentID = "agent-perm-drop"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		c.RunWorker(ctx, 15*time.Millisecond, func(_ context.Context, task Task) (string, error) {
+			return "ok:" + task.TaskID, nil
+		})
+	}()
+
+	select {
+	case <-doneCh:
+		time.Sleep(60 * time.Millisecond)
+		cancel()
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for retryable report delivery")
+	}
+	<-workerDone
+
+	mu.Lock()
+	defer mu.Unlock()
+	if permTries != 1 {
+		t.Fatalf("expected permanently rejected 409 report to be attempted once, got %d", permTries)
+	}
+	if retryTries < 2 {
+		t.Fatalf("expected 429 report to be retried, got %d attempts", retryTries)
+	}
+}
