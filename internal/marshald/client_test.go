@@ -1,16 +1,24 @@
 package marshald
 
 import (
+	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/loudmumble/mtls-core/certgen"
+	"github.com/loudmumble/mtls-core/mtls"
 )
 
 func TestNewClientValidation(t *testing.T) {
@@ -130,5 +138,193 @@ func TestIsRegisteredRejectsNon200AndRedirect(t *testing.T) {
 	c2 := NewClient(redirSrv.URL, t.TempDir(), ":8765")
 	if c2.isRegistered() {
 		t.Error("expected isRegistered() to reject redirects")
+	}
+}
+
+func TestClientMTLSRegisterTaskRoundTripAndRogueCARejection(t *testing.T) {
+	t.Setenv("LAMPREY_TLS_CERT", "")
+	t.Setenv("LAMPREY_TLS_KEY", "")
+	t.Setenv("LAMPREY_TLS_CA", "")
+	t.Setenv("MARSHALD_API_TOKEN", "lamprey-test-token")
+
+	dir := t.TempDir()
+	svidDir := filepath.Join(dir, "svid")
+	if err := os.MkdirAll(svidDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ca, err := certgen.NewCA("lamprey-test-fleet", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, _, err := ca.PEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCertPEM, srvKeyPEM, err := ca.Issue("marshald", []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spiffe, _ := url.Parse("spiffe://fleet.local/agent/lamprey")
+	cliCertPEM, cliKeyPEM, err := ca.IssueURI("lamprey", []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, []*url.URL{spiffe}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(svidDir, "cert.pem"), cliCertPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(svidDir, "key.pem"), cliKeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(svidDir, "ca.pem"), caPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	registered := false
+	accepted, completed, heartbeated := false, false, false
+	var completedOutput string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /agents", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		isReg := registered
+		mu.Unlock()
+		if isReg {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"agents": []map[string]string{{"agent_id": "agent-lamprey-1", "name": "lamprey"}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"agents": []any{}})
+	})
+	mux.HandleFunc("POST /agents", func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 {
+			http.Error(w, "expected TLS 1.3", http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer lamprey-test-token" {
+			http.Error(w, "missing bearer token", http.StatusUnauthorized)
+			return
+		}
+		id, err := mtls.PeerIdentity(r.TLS)
+		if err != nil || id.Name != "lamprey" {
+			http.Error(w, "bad peer", http.StatusForbidden)
+			return
+		}
+		mu.Lock()
+		registered = true
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"agent": map[string]string{"agent_id": "agent-lamprey-1"}})
+	})
+	mux.HandleFunc("POST /agents/{id}/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer lamprey-test-token" {
+			http.Error(w, "missing bearer token", http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		heartbeated = true
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /tasks", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("agent_id") != "agent-lamprey-1" || r.URL.Query().Get("status") != "submitted" {
+			http.Error(w, "unexpected query", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tasks": []Task{{TaskID: "t-lamprey-1", Title: "pcap-scan", InputData: `{"pcap":"capture.pcap"}`, Status: "submitted"}},
+		})
+	})
+	mux.HandleFunc("POST /tasks/{id}/accept", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		accepted = true
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("POST /tasks/{id}/complete", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			OutputData string `json:"output_data"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		completed = true
+		completedOutput = req.OutputData
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srvTLS, err := mtls.ServerConfig(srvCertPEM, srvKeyPEM, ca.Pool())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := &http.Server{Handler: mux}
+	go func() { _ = httpSrv.Serve(tls.NewListener(ln, srvTLS)) }()
+	defer httpSrv.Close()
+
+	c := NewClient("https://"+ln.Addr().String(), dir, ":8765")
+	c.Register()
+	if c.AgentID() != "agent-lamprey-1" {
+		t.Fatalf("expected agent-lamprey-1, got %q", c.AgentID())
+	}
+
+	// Second client instance should recover agent_id from GET /agents without re-registering.
+	c2 := NewClient("https://"+ln.Addr().String(), dir, ":8765")
+	c2.Register()
+	if c2.AgentID() != "agent-lamprey-1" {
+		t.Fatalf("expected recovered agent-lamprey-1, got %q", c2.AgentID())
+	}
+
+	ctx := context.Background()
+	if err := c.Heartbeat(ctx); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	tasks, err := c.PollPendingTasks(ctx)
+	if err != nil || len(tasks) != 1 || tasks[0].TaskID != "t-lamprey-1" {
+		t.Fatalf("poll tasks: err=%v tasks=%+v", err, tasks)
+	}
+	if err := c.AcceptTask(ctx, "t-lamprey-1"); err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	if err := c.CompleteTask(ctx, "t-lamprey-1", "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	mu.Lock()
+	ok := accepted && completed && heartbeated && completedOutput == "done"
+	mu.Unlock()
+	if !ok {
+		t.Fatalf("expected heartbeat/accept/complete all true: hb=%v accept=%v complete=%v out=%q", heartbeated, accepted, completed, completedOutput)
+	}
+
+	// Negative: rogue CA server must be rejected by client TLS verification.
+	rogueCA, err := certgen.NewCA("rogue-ca", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rCert, rKey, err := rogueCA.Issue("marshald", []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rTLS, err := mtls.ServerConfig(rCert, rKey, rogueCA.Pool())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rSrv := &http.Server{Handler: mux}
+	go func() { _ = rSrv.Serve(tls.NewListener(rln, rTLS)) }()
+	defer rSrv.Close()
+
+	cRogue := NewClient("https://"+rln.Addr().String(), dir, ":8765")
+	cRogue.agentID = "agent-lamprey-1"
+	if err := cRogue.Heartbeat(ctx); err == nil {
+		t.Fatal("expected rogue CA server to be rejected by mTLS client")
 	}
 }
