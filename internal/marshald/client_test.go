@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +25,11 @@ import (
 )
 
 func TestNewClientValidation(t *testing.T) {
+	t.Setenv(tlsCertEnv, "")
+	t.Setenv(tlsKeyEnv, "")
+	t.Setenv(tlsCAEnv, "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
+
 	if c := NewClient("", t.TempDir(), ":8765"); c != nil {
 		t.Error("expected nil client for empty URL")
 	}
@@ -35,6 +43,12 @@ func TestNewClientValidation(t *testing.T) {
 }
 
 func TestRegisterEd25519AndIdempotency(t *testing.T) {
+	t.Setenv(tlsCertEnv, "")
+	t.Setenv(tlsKeyEnv, "")
+	t.Setenv(tlsCAEnv, "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
+	t.Setenv("LAMPREY_PUBLIC_URL", "")
+
 	var mu sync.Mutex
 	registered := false
 	postCount := 0
@@ -78,6 +92,10 @@ func TestRegisterEd25519AndIdempotency(t *testing.T) {
 	owner, _ := gotBody["owner"].(string)
 	mu.Unlock()
 
+	if endpoint != "http://localhost:8765" {
+		t.Errorf("expected endpoint http://localhost:8765, got %q", endpoint)
+	}
+
 	pub, err := hex.DecodeString(pubHex)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
 		t.Fatalf("invalid public key: %q err=%v", pubHex, err)
@@ -115,6 +133,11 @@ func TestRegisterEd25519AndIdempotency(t *testing.T) {
 }
 
 func TestIsRegisteredRejectsNon200AndRedirect(t *testing.T) {
+	t.Setenv(tlsCertEnv, "")
+	t.Setenv(tlsKeyEnv, "")
+	t.Setenv(tlsCAEnv, "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/agents" {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -301,7 +324,8 @@ func TestClientMTLSRegisterTaskRoundTripAndRogueCARejection(t *testing.T) {
 		t.Fatalf("expected heartbeat/accept/complete all true: hb=%v accept=%v complete=%v out=%q", heartbeated, accepted, completed, completedOutput)
 	}
 
-	// Negative: rogue CA server must be rejected by client TLS verification.
+	// Negative: rogue CA server trusts the legitimate client CA pool (ca.Pool()),
+	// so ONLY client-side server-cert verification can reject the rogue server.
 	rogueCA, err := certgen.NewCA("rogue-ca", 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -310,7 +334,7 @@ func TestClientMTLSRegisterTaskRoundTripAndRogueCARejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rTLS, err := mtls.ServerConfig(rCert, rKey, rogueCA.Pool())
+	rTLS, err := mtls.ServerConfig(rCert, rKey, ca.Pool())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,13 +342,305 @@ func TestClientMTLSRegisterTaskRoundTripAndRogueCARejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rSrv := &http.Server{Handler: mux}
+	var rogueHits int
+	rSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		rogueHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})}
 	go func() { _ = rSrv.Serve(tls.NewListener(rln, rTLS)) }()
 	defer rSrv.Close()
 
 	cRogue := NewClient("https://"+rln.Addr().String(), dir, ":8765")
 	cRogue.agentID = "agent-lamprey-1"
-	if err := cRogue.Heartbeat(ctx); err == nil {
+	err = cRogue.Heartbeat(ctx)
+	if err == nil {
 		t.Fatal("expected rogue CA server to be rejected by mTLS client")
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	if !errors.As(err, &unknownAuth) {
+		t.Fatalf("expected x509.UnknownAuthorityError from client server-cert verification, got: %v", err)
+	}
+	mu.Lock()
+	gotRogueHits := rogueHits
+	mu.Unlock()
+	if gotRogueHits != 0 {
+		t.Fatalf("rogue server received %d HTTP requests, want 0", gotRogueHits)
+	}
+}
+
+func TestClientTLSFailsClosedOnInvalidOrPartialConfig(t *testing.T) {
+	t.Setenv("MARSHALD_API_TOKEN", "")
+	var hits int
+	var mu sync.Mutex
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Run("partial_env_vars", func(t *testing.T) {
+		t.Setenv(tlsCertEnv, "/tmp/partial-cert.pem")
+		t.Setenv(tlsKeyEnv, "")
+		t.Setenv(tlsCAEnv, "")
+
+		c := NewClient(srv.URL, t.TempDir(), ":8765")
+		c.agentID = "agent-1"
+		if err := c.Heartbeat(context.Background()); err == nil {
+			t.Fatal("expected Heartbeat to fail closed on partial TLS env vars")
+		}
+		if err := c.ReloadCert(); err == nil {
+			t.Fatal("expected ReloadCert to fail on partial TLS env vars")
+		}
+	})
+
+	t.Run("unreadable_ca_file", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv(tlsCertEnv, filepath.Join(dir, "cert.pem"))
+		t.Setenv(tlsKeyEnv, filepath.Join(dir, "key.pem"))
+		t.Setenv(tlsCAEnv, filepath.Join(dir, "missing-ca.pem"))
+
+		c := NewClient(srv.URL, t.TempDir(), ":8765")
+		c.agentID = "agent-1"
+		if err := c.Heartbeat(context.Background()); err == nil {
+			t.Fatal("expected Heartbeat to fail closed on unreadable CA file")
+		}
+		if err := c.ReloadCert(); err == nil {
+			t.Fatal("expected ReloadCert to fail on unreadable CA file")
+		}
+	})
+
+	mu.Lock()
+	gotHits := hits
+	mu.Unlock()
+	if gotHits != 0 {
+		t.Fatalf("server received %d requests despite failed TLS config; want 0", gotHits)
+	}
+}
+
+func TestClientRefusesBearerTokenOverCleartextHTTP(t *testing.T) {
+	t.Setenv(tlsCertEnv, "")
+	t.Setenv(tlsKeyEnv, "")
+	t.Setenv(tlsCAEnv, "")
+	t.Setenv("MARSHALD_API_TOKEN", "lamprey-secret-token")
+
+	var httpHits int
+	var mu sync.Mutex
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		httpHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpSrv.Close()
+
+	c := NewClient(httpSrv.URL, t.TempDir(), ":8765")
+	c.agentID = "agent-1"
+	if err := c.Heartbeat(context.Background()); err == nil {
+		t.Fatal("expected Heartbeat over cleartext HTTP with bearer token to fail")
+	}
+
+	mu.Lock()
+	gotHits := httpHits
+	mu.Unlock()
+	if gotHits != 0 {
+		t.Fatalf("cleartext HTTP server received %d requests; want 0", gotHits)
+	}
+}
+
+func TestClientAutoHotReloadsRotatedCertificate(t *testing.T) {
+	t.Setenv(tlsCertEnv, "")
+	t.Setenv(tlsKeyEnv, "")
+	t.Setenv(tlsCAEnv, "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
+
+	ca, err := certgen.NewCA("lamprey-rotate", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, _, err := ca.PEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCertPEM, srvKeyPEM, err := ca.Issue("marshald", []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spiffe, _ := url.Parse("spiffe://fleet.local/agent/lamprey")
+	cliCert1, cliKey1, err := ca.IssueURI("lamprey", []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, []*url.URL{spiffe}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCert2, cliKey2, err := ca.IssueURI("lamprey", []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, []*url.URL{spiffe}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var serials []string
+	srvTLS, err := mtls.ServerConfig(srvCertPEM, srvKeyPEM, ca.Pool())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			mu.Lock()
+			serials = append(serials, r.TLS.PeerCertificates[0].SerialNumber.String())
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = srvTLS
+	srv.StartTLS()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	svidDir := filepath.Join(dir, "svid")
+	_ = os.MkdirAll(svidDir, 0o700)
+	certPath := filepath.Join(svidDir, "cert.pem")
+	keyPath := filepath.Join(svidDir, "key.pem")
+	_ = os.WriteFile(certPath, cliCert1, 0o600)
+	_ = os.WriteFile(keyPath, cliKey1, 0o600)
+	_ = os.WriteFile(filepath.Join(svidDir, "ca.pem"), caPEM, 0o644)
+
+	c := NewClient(srv.URL, dir, ":8765")
+	c.agentID = "agent-rot"
+	if err := c.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("initial Heartbeat: %v", err)
+	}
+
+	_ = os.WriteFile(certPath, cliCert2, 0o600)
+	_ = os.WriteFile(keyPath, cliKey2, 0o600)
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(certPath, future, future)
+	_ = os.Chtimes(keyPath, future, future)
+
+	if err := c.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("post-rotation Heartbeat: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(serials) != 2 || serials[0] == serials[1] {
+		t.Fatalf("expected 2 distinct client cert serials, got %v", serials)
+	}
+}
+
+func TestClientRunWorkerRetriesFailedTerminalReports(t *testing.T) {
+	t.Setenv(tlsCertEnv, "")
+	t.Setenv(tlsKeyEnv, "")
+	t.Setenv(tlsCAEnv, "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
+
+	var (
+		mu              sync.Mutex
+		completeTries   int
+		failTries       int
+		handlerRuns     = map[string]int{}
+		taskStates      = map[string]string{"t-ok": "submitted", "t-err": "submitted"}
+		completedOutput string
+		failedOutput    string
+		allDoneCh       = make(chan struct{})
+		allDoneOnce     sync.Once
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/tasks":
+			var out []Task
+			for id, st := range taskStates {
+				if st == "submitted" {
+					out = append(out, Task{TaskID: id, Title: id, Status: st})
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"tasks": out})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/accept"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/tasks/"), "/accept")
+			taskStates[id] = "working"
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/complete"):
+			completeTries++
+			if completeTries == 1 {
+				http.Error(w, "transient unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			var body struct {
+				OutputData string `json:"output_data"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/tasks/"), "/complete")
+			taskStates[id] = "completed"
+			completedOutput = body.OutputData
+			w.WriteHeader(http.StatusOK)
+			if taskStates["t-ok"] == "completed" && taskStates["t-err"] == "failed" {
+				allDoneOnce.Do(func() { close(allDoneCh) })
+			}
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/fail"):
+			failTries++
+			if failTries == 1 {
+				http.Error(w, "transient unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			var body struct {
+				OutputData string `json:"output_data"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/tasks/"), "/fail")
+			taskStates[id] = "failed"
+			failedOutput = body.OutputData
+			w.WriteHeader(http.StatusOK)
+			if taskStates["t-ok"] == "completed" && taskStates["t-err"] == "failed" {
+				allDoneOnce.Do(func() { close(allDoneCh) })
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, t.TempDir(), ":8765")
+	c.agentID = "agent-retry"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		c.RunWorker(ctx, 15*time.Millisecond, func(_ context.Context, task Task) (string, error) {
+			mu.Lock()
+			handlerRuns[task.TaskID]++
+			mu.Unlock()
+			if task.TaskID == "t-err" {
+				return "", errors.New("handler-failed")
+			}
+			return "preserved-output", nil
+		})
+	}()
+
+	select {
+	case <-allDoneCh:
+		cancel()
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for retried terminal task reports")
+	}
+	<-doneCh
+
+	mu.Lock()
+	defer mu.Unlock()
+	if handlerRuns["t-ok"] != 1 || handlerRuns["t-err"] != 1 {
+		t.Fatalf("expected each handler to run once, got %v", handlerRuns)
+	}
+	if completeTries < 2 || failTries < 2 {
+		t.Fatalf("expected retries on 503, got completeTries=%d failTries=%d", completeTries, failTries)
+	}
+	if completedOutput != "preserved-output" || failedOutput != "handler-failed" {
+		t.Fatalf("unexpected outputs: completed=%q failed=%q", completedOutput, failedOutput)
 	}
 }

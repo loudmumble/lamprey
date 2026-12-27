@@ -24,6 +24,20 @@ import (
 	"github.com/loudmumble/mtls-core/mtls"
 )
 
+const (
+	tlsCertEnv = "LAMPREY_TLS_CERT"
+	tlsKeyEnv  = "LAMPREY_TLS_KEY"
+	tlsCAEnv   = "LAMPREY_TLS_CA"
+)
+
+type failClosedTransport struct {
+	err error
+}
+
+func (t failClosedTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, t.err
+}
+
 // Task represents a task dispatched by Marshald to Lamprey.
 type Task struct {
 	TaskID      string `json:"task_id"`
@@ -39,9 +53,21 @@ type Client struct {
 	dataDir     string
 	listenAddr  string
 	token       string
-	mu          sync.RWMutex
-	agentID     string
 	httpClient  *http.Client
+	transport   *http.Transport
+	reloader    *mtls.CertReloader
+	tlsCertPath string
+	tlsKeyPath  string
+	tlsErr      error
+
+	certMu      sync.Mutex
+	certModTime time.Time
+	keyModTime  time.Time
+
+	keyMu sync.Mutex
+
+	mu      sync.RWMutex
+	agentID string
 }
 
 func expandDir(dir string) string {
@@ -53,41 +79,68 @@ func expandDir(dir string) string {
 	return dir
 }
 
-func buildMTLSConfig(dataDir string) *tls.Config {
-	certPath := os.Getenv("LAMPREY_TLS_CERT")
-	keyPath := os.Getenv("LAMPREY_TLS_KEY")
-	caPath := os.Getenv("LAMPREY_TLS_CA")
-	if certPath == "" && dataDir != "" {
-		svidDir := filepath.Join(dataDir, "svid")
-		c, k, ca := filepath.Join(svidDir, "cert.pem"), filepath.Join(svidDir, "key.pem"), filepath.Join(svidDir, "ca.pem")
-		if _, err := os.Stat(c); err == nil {
-			certPath, keyPath, caPath = c, k, ca
+func resolveTLSPaths(dataDir string) (certPath, keyPath, caPath string, configured bool, err error) {
+	envCert := strings.TrimSpace(os.Getenv(tlsCertEnv))
+	envKey := strings.TrimSpace(os.Getenv(tlsKeyEnv))
+	envCA := strings.TrimSpace(os.Getenv(tlsCAEnv))
+	if envCert != "" || envKey != "" || envCA != "" {
+		if envCert == "" || envKey == "" || envCA == "" {
+			return "", "", "", true, fmt.Errorf(
+				"marshald: incomplete TLS configuration: %s, %s, and %s must all be set",
+				tlsCertEnv, tlsKeyEnv, tlsCAEnv,
+			)
+		}
+		return envCert, envKey, envCA, true, nil
+	}
+	if dataDir == "" {
+		return "", "", "", false, nil
+	}
+	svidDir := filepath.Join(dataDir, "svid")
+	c := filepath.Join(svidDir, "cert.pem")
+	k := filepath.Join(svidDir, "key.pem")
+	ca := filepath.Join(svidDir, "ca.pem")
+	anyPresent := false
+	for _, p := range []string{c, k, ca} {
+		_, statErr := os.Stat(p)
+		if statErr == nil {
+			anyPresent = true
+			break
+		}
+		if !os.IsNotExist(statErr) {
+			return "", "", "", true, fmt.Errorf("marshald: stat SVID file %s: %w", p, statErr)
 		}
 	}
-	if certPath == "" || keyPath == "" || caPath == "" {
-		return nil
+	if !anyPresent {
+		return "", "", "", false, nil
+	}
+	return c, k, ca, true, nil
+}
+
+func buildMTLSConfig(dataDir string) (*tls.Config, *mtls.CertReloader, string, string, error) {
+	certPath, keyPath, caPath, configured, err := resolveTLSPaths(dataDir)
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+	if !configured {
+		return nil, nil, "", "", nil
 	}
 	caPEM, err := os.ReadFile(caPath)
 	if err != nil {
-		slog.Warn("marshald: failed to read CA cert", "path", caPath, "err", err)
-		return nil
+		return nil, nil, "", "", fmt.Errorf("marshald: read CA cert %s: %w", caPath, err)
 	}
 	pool, err := mtls.LoadCertPool(caPEM)
 	if err != nil {
-		slog.Warn("marshald: invalid CA cert pool", "err", err)
-		return nil
+		return nil, nil, "", "", fmt.Errorf("marshald: invalid CA cert pool %s: %w", caPath, err)
 	}
 	reloader, err := mtls.NewCertReloader(certPath, keyPath)
 	if err != nil {
-		slog.Warn("marshald: failed to load client cert reloader", "err", err)
-		return nil
+		return nil, nil, "", "", fmt.Errorf("marshald: load client cert/key (%s, %s): %w", certPath, keyPath, err)
 	}
 	cfg, err := mtls.DynamicClientConfig(reloader, pool, "")
 	if err != nil {
-		slog.Warn("marshald: failed to build dynamic mTLS client config", "err", err)
-		return nil
+		return nil, nil, "", "", fmt.Errorf("marshald: build dynamic mTLS client config: %w", err)
 	}
-	return cfg
+	return cfg, reloader, certPath, keyPath, nil
 }
 
 // NewClient creates a new Marshald client. Returns nil if marshaldURL is empty
@@ -103,31 +156,131 @@ func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 		return nil
 	}
 	resolvedDir := expandDir(dataDir)
-	var transport *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		transport = dt.Clone()
+	token := strings.TrimSpace(os.Getenv("MARSHALD_API_TOKEN"))
+
+	var (
+		rt        http.RoundTripper
+		transport *http.Transport
+	)
+	tlsCfg, reloader, certPath, keyPath, tlsErr := buildMTLSConfig(resolvedDir)
+	if tlsErr != nil {
+		slog.Error("marshald: TLS configuration error; client will fail closed", "err", tlsErr)
+		rt = failClosedTransport{err: tlsErr}
 	} else {
-		transport = &http.Transport{}
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport = dt.Clone()
+		} else {
+			transport = &http.Transport{}
+		}
+		if tlsCfg != nil {
+			transport.TLSClientConfig = tlsCfg
+		}
+		rt = transport
 	}
-	if tlsCfg := buildMTLSConfig(resolvedDir); tlsCfg != nil {
-		transport.TLSClientConfig = tlsCfg
-	}
-	return &Client{
+
+	c := &Client{
 		marshaldURL: marshaldURL,
 		dataDir:     resolvedDir,
 		listenAddr:  listenAddr,
-		token:       os.Getenv("MARSHALD_API_TOKEN"),
+		token:       token,
 		httpClient: &http.Client{
 			Timeout:   10 * time.Second,
-			Transport: transport,
+			Transport: rt,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return fmt.Errorf("marshald: redirects are disabled")
 			},
 		},
+		transport:   transport,
+		reloader:    reloader,
+		tlsCertPath: certPath,
+		tlsKeyPath:  keyPath,
+		tlsErr:      tlsErr,
 	}
+
+	if tlsCfg != nil && reloader != nil {
+		if ci, err := os.Stat(certPath); err == nil {
+			c.certModTime = ci.ModTime()
+		}
+		if ki, err := os.Stat(keyPath); err == nil {
+			c.keyModTime = ki.ModTime()
+		}
+		origGetClientCert := tlsCfg.GetClientCertificate
+		tlsCfg.GetClientCertificate = func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			c.maybeReloadCert()
+			return origGetClientCert(cri)
+		}
+	}
+	return c
+}
+
+func (c *Client) maybeReloadCert() {
+	if c == nil || c.reloader == nil || c.tlsCertPath == "" || c.tlsKeyPath == "" {
+		return
+	}
+	cInfo, cErr := os.Stat(c.tlsCertPath)
+	kInfo, kErr := os.Stat(c.tlsKeyPath)
+	if cErr != nil || kErr != nil {
+		return
+	}
+	cMod := cInfo.ModTime()
+	kMod := kInfo.ModTime()
+
+	c.certMu.Lock()
+	defer c.certMu.Unlock()
+	if cMod.Equal(c.certModTime) && kMod.Equal(c.keyModTime) {
+		return
+	}
+	if err := c.reloader.Reload(); err != nil {
+		slog.Warn("marshald: failed to hot-reload mTLS certificate; keeping active cert", "err", err)
+		return
+	}
+	c.certModTime = cMod
+	c.keyModTime = kMod
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
+	slog.Info("marshald: hot-reloaded rotated mTLS certificate")
+}
+
+// ReloadCert reloads the client's leaf SVID certificate and key from disk.
+func (c *Client) ReloadCert() error {
+	if c == nil {
+		return nil
+	}
+	if c.tlsErr != nil {
+		return c.tlsErr
+	}
+	if c.reloader == nil {
+		return nil
+	}
+	c.certMu.Lock()
+	defer c.certMu.Unlock()
+	if err := c.reloader.Reload(); err != nil {
+		return err
+	}
+	if ci, err := os.Stat(c.tlsCertPath); err == nil {
+		c.certModTime = ci.ModTime()
+	}
+	if ki, err := os.Stat(c.tlsKeyPath); err == nil {
+		c.keyModTime = ki.ModTime()
+	}
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
+	return nil
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+	if c == nil {
+		return nil, fmt.Errorf("marshald: nil client")
+	}
+	if c.tlsErr != nil {
+		return nil, c.tlsErr
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.maybeReloadCert()
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -140,6 +293,9 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte) (*htt
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if c.token != "" {
+		if !strings.EqualFold(req.URL.Scheme, "https") {
+			return nil, fmt.Errorf("marshald: refusing to send bearer token over non-HTTPS scheme %q", req.URL.Scheme)
+		}
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	return c.httpClient.Do(req)
@@ -159,15 +315,33 @@ func (c *Client) AgentID() string {
 // registers it with a fresh Ed25519 keypair and records its agent ID.
 // Fire-and-forget: errors are logged but never fatal.
 func (c *Client) Register() {
+	c.RegisterContext(context.Background())
+}
+
+// RegisterContext registers Lamprey with Marshald while respecting ctx cancellation.
+func (c *Client) RegisterContext(ctx context.Context) {
 	if c == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if c.tlsErr != nil {
+		slog.Warn("marshald registration: aborted due to TLS config error", "err", c.tlsErr)
+		return
+	}
 
-	if id, ok := c.lookupAgentID(context.Background()); ok {
+	if id, ok := c.lookupAgentID(ctx); ok {
 		c.mu.Lock()
 		c.agentID = id
 		c.mu.Unlock()
 		slog.Info("lamprey already registered in marshald", "agent_id", id)
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 
@@ -177,9 +351,9 @@ func (c *Client) Register() {
 		return
 	}
 
-	endpoint := os.Getenv("LAMPREY_PUBLIC_URL")
+	endpoint := strings.TrimSpace(os.Getenv("LAMPREY_PUBLIC_URL"))
 	if endpoint == "" {
-		endpoint = fmt.Sprintf("https://localhost%s", c.listenAddr)
+		endpoint = fmt.Sprintf("http://localhost%s", c.listenAddr)
 	}
 	owner := "system"
 	name := "lamprey"
@@ -217,7 +391,7 @@ func (c *Client) Register() {
 		return
 	}
 
-	resp, err := c.do(context.Background(), http.MethodPost, "/agents", jsonBody)
+	resp, err := c.do(ctx, http.MethodPost, "/agents", jsonBody)
 	if err != nil {
 		slog.Warn("marshald registration: request failed", "err", err)
 		return
@@ -225,7 +399,7 @@ func (c *Client) Register() {
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
-	if resp.StatusCode == http.StatusCreated {
+	if resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusOK {
 		var out struct {
 			AgentID string `json:"agent_id"`
 			Agent   struct {
@@ -404,14 +578,157 @@ func (c *Client) FailTask(ctx context.Context, taskID, reason string) error {
 	return nil
 }
 
+type pendingReport struct {
+	taskID    string
+	completed bool
+	payload   string
+	attempts  int
+	nextRetry time.Time
+}
+
+func reportBackoff(interval time.Duration, attempts int) time.Duration {
+	base := interval
+	if base <= 0 {
+		base = 500 * time.Millisecond
+	}
+	if base > 2*time.Second {
+		base = 2 * time.Second
+	}
+	d := base
+	for i := 1; i < attempts && d < 30*time.Second; i++ {
+		d *= 2
+	}
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	return d
+}
+
+func hasPendingReport(pending []pendingReport, taskID string) bool {
+	for _, p := range pending {
+		if p.taskID == taskID {
+			return true
+		}
+	}
+	return false
+}
+
 // RunWorker polls Marshald on interval, executing handler for each submitted task.
+// Failed terminal reports (CompleteTask / FailTask) are retained and retried
+// with bounded backoff without re-running handler.
 func (c *Client) RunWorker(ctx context.Context, interval time.Duration, handler func(context.Context, Task) (string, error)) {
 	if c == nil || handler == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	var pending []pendingReport
+
+	sendReport := func(taskID string, completed bool, payload string) error {
+		if completed {
+			return c.CompleteTask(ctx, taskID, payload)
+		}
+		return c.FailTask(ctx, taskID, payload)
+	}
+
+	flushPending := func() {
+		if len(pending) == 0 || ctx.Err() != nil {
+			return
+		}
+		now := time.Now()
+		remaining := pending[:0]
+		for _, p := range pending {
+			if ctx.Err() != nil {
+				remaining = append(remaining, p)
+				continue
+			}
+			if now.Before(p.nextRetry) {
+				remaining = append(remaining, p)
+				continue
+			}
+			if err := sendReport(p.taskID, p.completed, p.payload); err != nil {
+				p.attempts++
+				p.nextRetry = time.Now().Add(reportBackoff(interval, p.attempts))
+				slog.Warn("marshald worker: terminal report retry failed",
+					"task_id", p.taskID, "completed", p.completed, "attempts", p.attempts, "err", err)
+				remaining = append(remaining, p)
+				continue
+			}
+		}
+		pending = remaining
+	}
+
+	recordTerminal := func(taskID string, completed bool, payload string) {
+		if err := sendReport(taskID, completed, payload); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			slog.Warn("marshald worker: terminal report failed; queued for retry",
+				"task_id", taskID, "completed", completed, "err", err)
+			pending = append(pending, pendingReport{
+				taskID:    taskID,
+				completed: completed,
+				payload:   payload,
+				attempts:  1,
+				nextRetry: time.Now().Add(reportBackoff(interval, 1)),
+			})
+		}
+	}
+
+	runOnce := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if c.AgentID() == "" {
+			c.RegisterContext(ctx)
+			if c.AgentID() == "" {
+				return
+			}
+		}
+		flushPending()
+		if ctx.Err() != nil {
+			return
+		}
+		if err := c.Heartbeat(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("marshald worker: heartbeat failed", "err", err)
+		}
+		tasks, err := c.PollPendingTasks(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("marshald worker: poll failed", "err", err)
+			}
+			return
+		}
+		for _, t := range tasks {
+			if ctx.Err() != nil {
+				return
+			}
+			if hasPendingReport(pending, t.TaskID) {
+				continue
+			}
+			if err := c.AcceptTask(ctx, t.TaskID); err != nil {
+				slog.Warn("marshald worker: accept failed", "task_id", t.TaskID, "err", err)
+				continue
+			}
+			out, err := handler(ctx, t)
+			if err != nil {
+				recordTerminal(t.TaskID, false, err.Error())
+			} else {
+				recordTerminal(t.TaskID, true, out)
+			}
+		}
+	}
+
+	runOnce()
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -419,30 +736,57 @@ func (c *Client) RunWorker(ctx context.Context, interval time.Duration, handler 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = c.Heartbeat(ctx)
-			tasks, err := c.PollPendingTasks(ctx)
-			if err != nil {
-				continue
-			}
-			for _, t := range tasks {
-				if err := c.AcceptTask(ctx, t.TaskID); err != nil {
-					continue
-				}
-				out, err := handler(ctx, t)
-				if err != nil {
-					_ = c.FailTask(ctx, t.TaskID, err.Error())
-				} else {
-					_ = c.CompleteTask(ctx, t.TaskID, out)
-				}
-			}
+			runOnce()
 		}
 	}
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".marshald-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // loadOrCreateKeyPair loads an Ed25519 keypair from the data directory,
 // or generates a new one if none exists. The keypair is stored as hex in
 // a JSON file at {dataDir}/marshald_key.json.
 func (c *Client) loadOrCreateKeyPair() (pubHex, privHex string, err error) {
+	c.keyMu.Lock()
+	defer c.keyMu.Unlock()
+
 	keyFile := filepath.Join(c.dataDir, "marshald_key.json")
 
 	data, err := os.ReadFile(keyFile)
@@ -463,15 +807,14 @@ func (c *Client) loadOrCreateKeyPair() (pubHex, privHex string, err error) {
 	pubHex = hex.EncodeToString(pub)
 	privHex = hex.EncodeToString(priv)
 
-	kpJSON, _ := json.Marshal(map[string]string{
-		"public_key":  pubHex,
-		"private_key": privHex,
-	})
-	if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
-		slog.Warn("marshald: could not create data directory", "err", err)
-	}
-	if writeErr := os.WriteFile(keyFile, kpJSON, 0o600); writeErr != nil {
-		slog.Warn("marshald: could not persist keypair", "err", writeErr)
+	if c.dataDir != "" {
+		kpJSON, _ := json.Marshal(map[string]string{
+			"public_key":  pubHex,
+			"private_key": privHex,
+		})
+		if writeErr := atomicWriteFile(keyFile, kpJSON, 0o600); writeErr != nil {
+			slog.Warn("marshald: could not persist keypair", "err", writeErr)
+		}
 	}
 
 	return pubHex, privHex, nil
