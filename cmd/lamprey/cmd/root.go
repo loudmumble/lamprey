@@ -50,6 +50,7 @@ var rootCmd = &cobra.Command{
 		}
 		resolvedDataDir := expandDataDir(dataDir)
 		if dwURL != "" {
+			fmt.Fprintln(cmd.ErrOrStderr(), "Warning: Darkwarden integration is experimental. Lamprey enrols and renews an identity, but does not yet use it for mTLS or denylist checks.")
 			svidDir := filepath.Join(resolvedDataDir, "svid")
 			var svid *darkwarden.SVID
 			var err error
@@ -88,6 +89,7 @@ var rootCmd = &cobra.Command{
 			}()
 		}
 		if marshaldURL != "" {
+			fmt.Fprintln(cmd.ErrOrStderr(), "Warning: Marshald registration is experimental and best-effort; it may not complete before short commands exit.")
 			client := marshald.NewClient(marshaldURL, resolvedDataDir, fmt.Sprintf(":%d", streamPort))
 			if client != nil {
 				go client.Register()
@@ -109,9 +111,14 @@ func Execute() {
 
 func init() {
 	rootCmd.SetVersionTemplate("lamprey version {{.Version}}\n")
-	rootCmd.PersistentFlags().StringVar(&dwURL, "dw-url", "", "Darkwarden authority HTTPS URL")
+	rootCmd.PersistentFlags().StringVar(&dwURL, "dw-url", "", "Experimental: Darkwarden authority HTTPS URL")
 	rootCmd.PersistentFlags().StringVar(&dwToken, "dw-token", "", "Darkwarden join token (prefer DARKWARDEN_JOIN_TOKEN env var)")
 	rootCmd.PersistentFlags().StringVar(&dwCA, "dw-ca", "", "Darkwarden CA: PEM file path or inline PEM")
-	rootCmd.PersistentFlags().StringVar(&marshaldURL, "marshald-url", "", "Marshald agent registry URL")
+	rootCmd.PersistentFlags().StringVar(&marshaldURL, "marshald-url", "", "Experimental: Marshald agent registry URL")
+	// Experimental integrations: kept working for existing users, hidden from
+	// --help until they do something useful end to end.
+	for _, f := range []string{"dw-url", "dw-token", "dw-ca", "marshald-url"} {
+		_ = rootCmd.PersistentFlags().MarkHidden(f)
+	}
 	rootCmd.PersistentFlags().StringVar(&dataDir, "data-dir", os.Getenv("LAMPREY_DATA_DIR"), "Data directory (default ~/.lamprey)")
 }

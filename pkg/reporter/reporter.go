@@ -103,35 +103,43 @@ func NewTrafficReporter(format config.OutputFormat) *TrafficReporter {
 // BuildReportOpts contains options for building a report.
 type BuildReportOpts struct {
 	Dissections []map[string]interface{}
-	Credentials []SummaryItem
-	Anomalies   []SummaryItem
-	Hosts       []SummaryItem
-	DNSThreats  []SummaryItem
-	TLSInfo     []SummaryItem
-	Signatures  []SummaryItem
-	Flows       []SummaryItem
-	IOCMatches  []SummaryItem
-	Enrichment  []SummaryItem
-	HTTPTxns    []SummaryItem
-	TLSCerts    []SummaryItem
-	Rollups     []SummaryItem
-	MLAnomalies []SummaryItem
-	PacketCount int
-	Duration    float64
+	// ProtocolCounts and DissectedPackets let streaming callers report the
+	// protocol breakdown without retaining one summary per packet. They are
+	// used only when Dissections is empty.
+	ProtocolCounts   map[string]int
+	DissectedPackets int
+	Credentials      []SummaryItem
+	Anomalies        []SummaryItem
+	Hosts            []SummaryItem
+	DNSThreats       []SummaryItem
+	TLSInfo          []SummaryItem
+	Signatures       []SummaryItem
+	Flows            []SummaryItem
+	IOCMatches       []SummaryItem
+	Enrichment       []SummaryItem
+	HTTPTxns         []SummaryItem
+	TLSCerts         []SummaryItem
+	Rollups          []SummaryItem
+	MLAnomalies      []SummaryItem
+	PacketCount      int
+	Duration         float64
 }
 
 // BuildReport builds a comprehensive report from all analysis results.
 func (r *TrafficReporter) BuildReport(opts BuildReportOpts) *TrafficReport {
 	report := NewTrafficReport(opts.PacketCount, opts.Duration)
 
+	protoCounts, dissected := opts.ProtocolCounts, opts.DissectedPackets
 	if len(opts.Dissections) > 0 {
-		section := NewReportSection("Protocol Analysis")
-		protoCounts := make(map[string]int)
+		protoCounts, dissected = make(map[string]int), len(opts.Dissections)
 		for _, d := range opts.Dissections {
 			if proto, ok := d["protocol"].(string); ok {
 				protoCounts[proto]++
 			}
 		}
+	}
+	if dissected > 0 {
+		section := NewReportSection("Protocol Analysis")
 		// Deterministic order (most packets first, then name) so reports diff cleanly.
 		protos := make([]string, 0, len(protoCounts))
 		for proto := range protoCounts {
@@ -146,7 +154,7 @@ func (r *TrafficReporter) BuildReport(opts BuildReportOpts) *TrafficReport {
 		for _, proto := range protos {
 			section.Add(map[string]interface{}{"protocol": proto, "count": protoCounts[proto]})
 		}
-		section.Summary = fmt.Sprintf("%d packets analyzed, %d protocols detected", len(opts.Dissections), len(protoCounts))
+		section.Summary = fmt.Sprintf("%d packets analyzed, %d protocols detected", dissected, len(protoCounts))
 		report.AddSection(section)
 	}
 

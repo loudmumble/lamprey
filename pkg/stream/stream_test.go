@@ -309,3 +309,14 @@ func TestStreamServerTLSValidation(t *testing.T) {
 		t.Fatalf("expected error for invalid TLS files, got %+v", info2)
 	}
 }
+
+func TestReplayCoverageReportsTruncation(t *testing.T) {
+	s := NewStreamServer("127.0.0.1", 0)
+	s.MaxMessageLog = 3
+	for i := 0; i < 5; i++ {
+		s.Broadcast(&WSMessage{Event: "packet"})
+	}
+	if buffered, total := s.ReplayCoverage(); buffered != 3 || total != 5 {
+		t.Fatalf("ReplayCoverage = (%d, %d), want (3, 5)", buffered, total)
+	}
+}
