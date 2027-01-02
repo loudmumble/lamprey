@@ -62,8 +62,7 @@ Be clear about these before deploying Lamprey anywhere that matters.
 
 **Experimental (off by default, hidden from `--help`):**
 - `analyze --ml`: Isolation Forest flow scoring. Results are capped at severity `low`, and scoring is skipped below 50 flows.
-- `--dw-url` / `--dw-token` / `--dw-ca` (Darkwarden): enrols and renews an identity, but does not yet use it for mTLS or denylist checks.
-- `--marshald-url` (Marshald): best-effort registration that may not finish before short commands exit.
+- Optional mTLS identity enrollment and external registry hooks are available for custom enterprise deployments (disabled by default in standalone mode).
 - **GUI** (`gui/`, Wails): a separate module that needs the frontend built with npm. It isn't covered by CI or the detection corpus.
 
 ---
@@ -700,9 +699,7 @@ In addition to the 8 tools above, `lamprey serve` advertises and implements:
 |----------|---------|-------------|
 | `LAMPREY_ALLOWED_DIR` | `serve` (MCP) | Optional root directory confining MCP PCAP and rules file reads |
 | `LAMPREY_STREAM_TOKEN` | `stream` | Bearer token required on `/ws` WebSocket upgrades (alternative to `--token`) |
-| `LAMPREY_DATA_DIR` | root / `dw` / `marshald` | Default data directory for SVIDs and registry keys (default `~/.lamprey`) |
-| `DARKWARDEN_JOIN_TOKEN` | root (`--dw-url`) | Single-use join token for Darkwarden mTLS enrollment (preferred over `--dw-token`) |
-| `LAMPREY_PUBLIC_URL` | root (`--marshald-url`) | Public endpoint URL advertised when registering with Marshald |
+| `LAMPREY_DATA_DIR` | root | Default local data directory for runtime state and certificates (default `~/.lamprey`) |
 
 ### Smithery configuration
 
@@ -779,3 +776,9 @@ go test ./pkg/detector/ -v
 | MCP server | Custom JSON-RPC 2.0 over stdio |
 | Build | `go build`, `CGO_ENABLED=0` |
 | Tests | `go test` (stdlib) |
+
+---
+
+### Commercial Licensing, Audits & Advisory
+Maintained by **loudmumble LLC** ([loudmumble.com](https://loudmumble.com)).  
+Available for agentic AI & MCP security audits, sovereign local-first AI isolation pilots, custom security tooling, and commercial licensing inquiries: **dev@loudmumble.com**.
