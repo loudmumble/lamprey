@@ -12,7 +12,7 @@ Include, if you can:
 - a minimal capture or input that reproduces the problem (or a script that generates one)
 - what happened (crash, hang, memory blow-up, file written outside the target directory, etc.)
 
-You should get an acknowledgement within 7 days. Fixes for confirmed issues ship in a patch release with a regression test, and the reporter is credited unless they ask not to be.
+You may also contact **dev@loudmumble.com** directly. You should get an acknowledgement within 72 hours. Fixes for confirmed issues ship in a patch release with a regression test, and the reporter is credited unless they ask not to be.
 
 ## Supported versions
 
